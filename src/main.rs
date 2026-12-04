@@ -898,8 +898,7 @@ impl App {
         }
 
         let hint = if scanning {
-            let stage = if self.scan_stage.is_empty() { "Выполняется поиск обновлений драйверов…".to_owned() } else { self.scan_stage.clone() };
-            format!("{stage}  ·  нажмите СКАН, чтобы отменить")
+            if self.scan_stage.is_empty() { "Выполняется поиск обновлений драйверов…".to_owned() } else { self.scan_stage.clone() }
         } else if !self.scanned { "Нажмите кнопку СКАН, чтобы проверить состояние драйверов.".to_owned() }
         else if outdated == 0 { format!("Все драйверы актуальны. В списке: {actual} установленных драйверов.") }
         else { format!("Найдено обновлений: {outdated} из {} драйверов. Нажмите на значок, чтобы открыть список.", outdated + actual) };

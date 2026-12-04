@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "hubApi": 1,
   "id": "thoddriver",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "platform": "win-x64",
   "mode": "standalone",
   "requiresElevation": true,
