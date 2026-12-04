@@ -6,6 +6,7 @@ mod logging;
 mod wua;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -57,8 +58,8 @@ impl Origin {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category { Device, Game }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Icon { Bluetooth, Network, System, Display, Audio, Usb, Input, Printer, Storage, VcOld, VcMid, VcNew, Silverlight, DotNet, DirectX }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Icon { Bluetooth, Network, System, Display, Audio, Usb, Input, Printer, Storage, Vc2008, Vc2010, Vc2012, Vc2013, Vc2015, Vc2017, Vc2019, Silverlight, DotNet, DirectX, Gamepad, Gear, App }
 
 /// Определяет категорию, иконку и название подсистемы по названию/классу устройства.
 fn classify(title: &str, class: &str) -> (Category, Icon, String) {
@@ -69,9 +70,13 @@ fn classify(title: &str, class: &str) -> (Category, Icon, String) {
         let icon = if t.contains("silverlight") { Icon::Silverlight }
             else if t.contains("directx") { Icon::DirectX }
             else if t.contains(".net") { Icon::DotNet }
-            else if has(&["2005", "2008"]) { Icon::VcOld }
-            else if t.contains("2010") { Icon::VcMid }
-            else { Icon::VcNew };
+            else if has(&["2005", "2008"]) { Icon::Vc2008 }
+            else if t.contains("2010") { Icon::Vc2010 }
+            else if t.contains("2012") { Icon::Vc2012 }
+            else if t.contains("2013") { Icon::Vc2013 }
+            else if t.contains("2015") { Icon::Vc2015 }
+            else if t.contains("2017") { Icon::Vc2017 }
+            else { Icon::Vc2019 };
         return (Category::Game, icon, "Game Support".to_owned());
     }
     let (icon, group) = if has(&["bluetooth"]) { (Icon::Bluetooth, "Bluetooth") }
@@ -123,33 +128,6 @@ impl Item {
             selected: true, origin: Origin::Booster, update: Some(update), category, icon, group, expanded: false,
         }
     }
-
-    fn demo(group: &str, title: &str, icon: Icon, category: Category, current: &str, new: &str, selected: bool) -> Self {
-        Self {
-            id: format!("demo|{title}"), title: title.to_owned(), class: group.to_owned(), vendor: "Demo".to_owned(), date: new.to_owned(),
-            current_version: current.to_owned(), new_version: new.to_owned(), selected, origin: Origin::Booster, update: None,
-            category, icon, group: group.to_owned(), expanded: false,
-        }
-    }
-}
-
-fn demo_items() -> Vec<Item> {
-    use Category::*; use Icon::*;
-    vec![
-        Item::demo("Bluetooth", "Intel(R) Wireless Bluetooth(R)", Bluetooth, Device, "31.07.2026", "01.09.2026", true),
-        Item::demo("Сетевые адаптеры", "Intel(R) Wi-Fi 6E AX210 160MHz", Network, Device, "29.07.2026", "16.09.2026", true),
-        Item::demo("Сетевые адаптеры", "Realtek Gaming 2.5GbE Family Controller", Network, Device, "03.06.2026", "03.06.2026", true),
-        Item::demo("Системные устройства", "Intel(R) Management Engine Interface #1", System, Device, "13.01.2026", "30.06.2026", true),
-        Item::demo("Game Support", "Microsoft Visual C++ 2008 Redistributable (x86)", VcOld, Game, "9.0.30729", "9.0.30729.4148", true),
-        Item::demo("Game Support", "Microsoft Silverlight", Silverlight, Game, "", "5.1.50918.0", false),
-        Item::demo("Game Support", "Microsoft Visual C++ 2008 Redistributable (x64)", VcOld, Game, "", "9.0.30729.4148", false),
-        Item::demo("Game Support", "Microsoft Visual C++ 2010 Redistributable (x64)", VcMid, Game, "", "10.0.40219.0", false),
-        Item::demo("Game Support", "Microsoft Visual C++ 2010 Redistributable (x86)", VcMid, Game, "", "10.0.40219.0", false),
-        Item::demo("Game Support", "Microsoft Visual C++ 2013 Redistributable (x64)", VcNew, Game, "", "12.0.40664.0", false),
-        Item::demo("Game Support", "Microsoft Visual C++ 2013 Redistributable (x86)", VcNew, Game, "", "12.0.40664.0", false),
-        Item::demo("Game Support", "Microsoft .NET Framework 4.8", DotNet, Game, "", "4.8.4084.0", false),
-        Item::demo("Game Support", "Microsoft DirectX Runtime", DirectX, Game, "", "9.29.1974", false),
-    ]
 }
 
 enum Message {
@@ -168,6 +146,60 @@ enum Screen { Home, List, Work }
 struct Menu { target: Option<String>, pos: Pos2, opened: f64 }
 
 enum RowAct { Update, OpenMenu(Pos2) }
+
+/// Настоящие иконки Windows и приложений, встроенные в исполняемый файл.
+struct IconSet { textures: HashMap<Icon, egui::TextureHandle> }
+
+const ICON_ASSETS: &[(Icon, &[u8])] = &[
+    (Icon::Bluetooth, include_bytes!("../assets/icons/bluetooth.png")),
+    (Icon::Network, include_bytes!("../assets/icons/network.png")),
+    (Icon::System, include_bytes!("../assets/icons/system.png")),
+    (Icon::Display, include_bytes!("../assets/icons/display.png")),
+    (Icon::Audio, include_bytes!("../assets/icons/audio.png")),
+    (Icon::Usb, include_bytes!("../assets/icons/usb.png")),
+    (Icon::Input, include_bytes!("../assets/icons/input.png")),
+    (Icon::Printer, include_bytes!("../assets/icons/printer.png")),
+    (Icon::Storage, include_bytes!("../assets/icons/storage.png")),
+    (Icon::Vc2008, include_bytes!("../assets/icons/vc2008.png")),
+    (Icon::Vc2010, include_bytes!("../assets/icons/vc2010.png")),
+    (Icon::Vc2012, include_bytes!("../assets/icons/vc2012.png")),
+    (Icon::Vc2013, include_bytes!("../assets/icons/vc2013.png")),
+    (Icon::Vc2015, include_bytes!("../assets/icons/vc2015.png")),
+    (Icon::Vc2017, include_bytes!("../assets/icons/vc2017.png")),
+    (Icon::Vc2019, include_bytes!("../assets/icons/vc2019.png")),
+    (Icon::Silverlight, include_bytes!("../assets/icons/silverlight.png")),
+    (Icon::DotNet, include_bytes!("../assets/icons/dotnet.png")),
+    (Icon::DirectX, include_bytes!("../assets/icons/directx.png")),
+    (Icon::Gamepad, include_bytes!("../assets/icons/gamepad.png")),
+    (Icon::Gear, include_bytes!("../assets/icons/gear.png")),
+    (Icon::App, include_bytes!("../assets/app-icon.png")),
+];
+
+impl IconSet {
+    fn load(ctx: &egui::Context) -> Self {
+        let mut textures = HashMap::new();
+        for (icon, bytes) in ICON_ASSETS {
+            let Ok(image) = image::load_from_memory(bytes) else { continue };
+            let rgba = image.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            textures.insert(*icon, ctx.load_texture(format!("icon-{icon:?}"), pixels, egui::TextureOptions::LINEAR));
+        }
+        Self { textures }
+    }
+
+    fn id(&self, icon: Icon) -> Option<egui::TextureId> {
+        self.textures.get(&icon).map(|texture| texture.id())
+    }
+}
+
+/// Рисует готовую иконку в квадрате `size`; никакой ручной графики.
+fn draw_icon(p: &Painter, texture: Option<egui::TextureId>, c: Pos2, size: f32, k: f32) {
+    if let Some(id) = texture {
+        let rect = Rect::from_center_size(c, vec2(size, size));
+        p.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(k));
+    }
+}
 
 struct App {
     state: State,
@@ -190,7 +222,7 @@ struct App {
     menu: Option<Menu>,
     settings_open: bool,
     toast: Option<(String, f64)>,
-    demo: bool,
+    icons: IconSet,
 }
 
 fn data_dir() -> PathBuf {
@@ -301,123 +333,6 @@ fn flat_button(ui: &mut Ui, rect: Rect, id: Id, label: &str, fill: Color32, hove
     resp
 }
 
-fn draw_monitor(p: &Painter, c: Pos2, s: f32, screen: Color32, k: f32) {
-    p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0 * s), vec2(28.0 * s, 19.0 * s)), 2.5 * s, Color32::from_rgb(52, 70, 98).gamma_multiply(k));
-    p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0 * s), vec2(24.0 * s, 15.0 * s)), 1.5 * s, screen.gamma_multiply(k));
-    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 8.5 * s), vec2(4.0 * s, 4.0 * s)), 0.0, Color32::from_rgb(120, 130, 145).gamma_multiply(k));
-    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 11.0 * s), vec2(15.0 * s, 3.0 * s)), 1.5 * s, Color32::from_rgb(150, 158, 170).gamma_multiply(k));
-}
-
-fn draw_tile(p: &Painter, c: Pos2, s: f32, fill: Color32, k: f32) {
-    p.rect_filled(Rect::from_center_size(c, vec2(32.0 * s, 32.0 * s)), 6.0 * s, fill.gamma_multiply(k));
-}
-
-fn draw_infinity(p: &Painter, c: Pos2, s: f32, a: Color32, b: Color32, k: f32) {
-    p.circle_stroke(c + vec2(-5.2 * s, 0.0), 5.4 * s, Stroke::new(3.0 * s, a.gamma_multiply(k)));
-    p.circle_stroke(c + vec2(5.2 * s, 0.0), 5.4 * s, Stroke::new(3.0 * s, b.gamma_multiply(k)));
-}
-
-fn draw_icon(p: &Painter, c: Pos2, size: f32, icon: Icon, k: f32) {
-    let s = size / 34.0;
-    let white = Color32::WHITE.gamma_multiply(k);
-    let pt = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
-    match icon {
-        Icon::Bluetooth => {
-            p.circle_filled(c, 17.0 * s, Color32::from_rgb(20, 120, 250).gamma_multiply(k));
-            let pts = vec![pt(-5.0, -5.0), pt(5.0, 5.0), pt(0.0, 9.5), pt(0.0, -9.5), pt(5.0, -5.0), pt(-5.0, 5.0)];
-            p.add(Shape::line(pts, Stroke::new(2.0 * s, white)));
-        }
-        Icon::Network => draw_monitor(p, c, s, Color32::from_rgb(70, 170, 245), k),
-        Icon::Display => draw_monitor(p, c, s, Color32::from_rgb(150, 110, 235), k),
-        Icon::System => {
-            for i in -2..=2 {
-                let o = i as f32 * 5.0;
-                p.line_segment([pt(o, -15.0), pt(o, 15.0)], Stroke::new(2.0 * s, Color32::from_rgb(150, 160, 175).gamma_multiply(k)));
-                p.line_segment([pt(-15.0, o), pt(15.0, o)], Stroke::new(2.0 * s, Color32::from_rgb(150, 160, 175).gamma_multiply(k)));
-            }
-            p.rect_filled(Rect::from_center_size(c, vec2(22.0 * s, 22.0 * s)), 3.0 * s, Color32::from_rgb(60, 120, 200).gamma_multiply(k));
-            p.rect_filled(Rect::from_center_size(c, vec2(11.0 * s, 11.0 * s)), 2.0 * s, Color32::from_rgb(150, 200, 250).gamma_multiply(k));
-        }
-        Icon::Audio => {
-            let body = vec![pt(-11.0, -5.0), pt(-5.0, -5.0), pt(3.0, -11.0), pt(3.0, 11.0), pt(-5.0, 5.0), pt(-11.0, 5.0)];
-            p.add(Shape::convex_polygon(body, Color32::from_rgb(205, 210, 220).gamma_multiply(k), Stroke::NONE));
-            thick_arc(p, pt(3.0, 0.0), 8.0 * s, -0.9, 1.8, 2.0 * s, Color32::from_rgb(120, 190, 250).gamma_multiply(k));
-            thick_arc(p, pt(3.0, 0.0), 13.0 * s, -0.9, 1.8, 2.0 * s, Color32::from_rgb(120, 190, 250).gamma_multiply(k));
-        }
-        Icon::Usb => {
-            let col = Color32::from_rgb(205, 210, 220).gamma_multiply(k);
-            let st = Stroke::new(2.2 * s, col);
-            p.line_segment([pt(-12.0, 0.0), pt(11.0, 0.0)], st);
-            p.circle_filled(pt(-12.0, 0.0), 3.4 * s, col);
-            p.add(Shape::line(vec![pt(-3.0, 0.0), pt(1.0, -7.0), pt(7.0, -7.0)], st));
-            p.add(Shape::line(vec![pt(0.0, 0.0), pt(4.0, 7.0), pt(7.0, 7.0)], st));
-            p.rect_filled(Rect::from_center_size(pt(9.0, -7.0), vec2(5.0 * s, 5.0 * s)), 0.0, col);
-            p.circle_filled(pt(9.0, 7.0), 2.8 * s, col);
-            p.add(Shape::convex_polygon(vec![pt(11.0, -3.5), pt(16.0, 0.0), pt(11.0, 3.5)], col, Stroke::NONE));
-        }
-        Icon::Input => {
-            p.rect_filled(Rect::from_center_size(c, vec2(18.0 * s, 28.0 * s)), 9.0 * s, Color32::from_rgb(210, 214, 224).gamma_multiply(k));
-            p.line_segment([pt(0.0, -14.0), pt(0.0, -3.0)], Stroke::new(1.6 * s, Color32::from_rgb(70, 75, 90).gamma_multiply(k)));
-        }
-        Icon::Printer => {
-            p.rect_filled(Rect::from_center_size(pt(0.0, -6.0), vec2(14.0 * s, 10.0 * s)), 1.0, white);
-            p.rect_filled(Rect::from_center_size(pt(0.0, 2.0), vec2(28.0 * s, 12.0 * s)), 3.0 * s, Color32::from_rgb(150, 158, 175).gamma_multiply(k));
-            p.rect_filled(Rect::from_center_size(pt(0.0, 9.0), vec2(14.0 * s, 9.0 * s)), 1.0, white);
-        }
-        Icon::Storage => {
-            p.rect_filled(Rect::from_center_size(c, vec2(28.0 * s, 18.0 * s)), 3.0 * s, Color32::from_rgb(150, 158, 175).gamma_multiply(k));
-            p.circle_filled(pt(8.0, 4.0), 2.0 * s, GREEN.gamma_multiply(k));
-        }
-        Icon::VcOld => {
-            draw_tile(p, c, s, Color32::from_rgb(244, 244, 244), k);
-            draw_infinity(p, c, s, Color32::from_rgb(240, 120, 30), Color32::from_rgb(70, 170, 90), k);
-        }
-        Icon::VcMid => {
-            draw_tile(p, c, s, Color32::from_rgb(105, 62, 165), k);
-            draw_infinity(p, c, s, Color32::WHITE, Color32::from_rgb(200, 180, 245), k);
-        }
-        Icon::VcNew => {
-            draw_tile(p, c, s, Color32::from_rgb(96, 46, 150), k);
-            let pts = vec![pt(9.0, -9.0), pt(9.0, 9.0), pt(-3.0, 4.0), pt(-8.0, 8.0), pt(-10.0, 6.0), pt(-10.0, -6.0), pt(-8.0, -8.0), pt(-3.0, -4.0), pt(9.0, -9.0)];
-            p.add(Shape::line(pts, Stroke::new(2.0 * s, white)));
-        }
-        Icon::Silverlight => {
-            draw_tile(p, c, s, Color32::from_rgb(235, 243, 252), k);
-            p.circle_filled(c, 11.0 * s, Color32::from_rgb(90, 170, 235).gamma_multiply(k));
-            thick_arc(p, c, 6.0 * s, 0.4, 3.6, 2.4 * s, Color32::WHITE.gamma_multiply(k));
-        }
-        Icon::DotNet => {
-            draw_tile(p, c, s, Color32::from_rgb(88, 60, 190), k);
-            text(p, c, Align2::CENTER_CENTER, ".NET", 12.0 * s, Color32::WHITE.gamma_multiply(k));
-        }
-        Icon::DirectX => {
-            draw_tile(p, c, s, Color32::from_rgb(30, 34, 40), k);
-            let st = Stroke::new(3.0 * s, Color32::from_rgb(110, 210, 90).gamma_multiply(k));
-            p.line_segment([pt(-8.0, -8.0), pt(8.0, 8.0)], st);
-            p.line_segment([pt(8.0, -8.0), pt(-8.0, 8.0)], st);
-        }
-    }
-}
-
-fn draw_gamepad(p: &Painter, c: Pos2, k: f32) {
-    let gray = Color32::from_rgb(150, 152, 158).gamma_multiply(k);
-    let dark = Color32::from_rgb(36, 36, 36).gamma_multiply(k);
-    p.rect_filled(Rect::from_center_size(c, vec2(36.0, 22.0)), 10.0, gray);
-    p.rect_filled(Rect::from_center_size(c + vec2(-9.0, 0.0), vec2(9.0, 3.0)), 1.0, dark);
-    p.rect_filled(Rect::from_center_size(c + vec2(-9.0, 0.0), vec2(3.0, 9.0)), 1.0, dark);
-    p.circle_filled(c + vec2(8.0, 3.5), 2.4, dark);
-    p.circle_filled(c + vec2(12.5, -2.0), 2.4, dark);
-}
-
-fn draw_gear(p: &Painter, c: Pos2, color: Color32) {
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        p.line_segment([pos2(c.x + 6.5 * a.cos(), c.y + 6.5 * a.sin()), pos2(c.x + 9.0 * a.cos(), c.y + 9.0 * a.sin())], Stroke::new(2.6_f32, color));
-    }
-    p.circle_stroke(c, 6.0, Stroke::new(2.2_f32, color));
-    p.circle_filled(c, 2.2, color);
-}
-
 fn open_device_manager() -> std::io::Result<()> {
     std::process::Command::new("mmc.exe").arg("devmgmt.msc").spawn().map(|_| ())
 }
@@ -432,14 +347,12 @@ impl App {
         visuals.extreme_bg_color = Color32::from_rgb(26, 26, 26);
         cc.egui_ctx.set_visuals(visuals);
         let (tx, rx) = channel();
-        let demo = std::env::args().skip(1).any(|a| a == "--demo");
-        let mut app = Self {
+        let icons = IconSet::load(&cc.egui_ctx);
+        Self {
             state: State::Idle, screen: Screen::Home, tx, rx, candidates: Vec::new(), installed_count: 0, logs: Vec::new(), work_log_start: 0,
             backup: true, restore_point: true, inf_folder: String::new(), reboot: false, source: SourceChoice::Both,
-            ignored: load_ignored(), scanned: false, filter: None, list_opened: 0.0, menu: None, settings_open: false, toast: None, demo,
-        };
-        if demo { app.installed_count = 152; }
-        app
+            ignored: load_ignored(), scanned: false, filter: None, list_opened: 0.0, menu: None, settings_open: false, toast: None, icons,
+        }
     }
 
     fn note(&mut self, message: impl Into<String>) {
@@ -457,16 +370,9 @@ impl App {
         self.candidates.clear();
         self.note(format!("Поиск обновлений: {}.", self.source.label()));
         let tx = self.tx.clone();
-        if self.demo {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(3200));
-                let _ = tx.send(Message::Scan { drivers: demo_items(), installed: 152 });
-            });
-            return;
-        }
         let source = self.source;
         thread::spawn(move || {
-            let installed = drivers::installed().map(|list| list.len()).unwrap_or(0);
+            let mut installed = drivers::installed().map(|list| list.len()).unwrap_or(0);
             let mut items = Vec::new();
             let mut errors = Vec::new();
             let mut sources_run = 0;
@@ -483,6 +389,7 @@ impl App {
             if source.includes_booster() {
                 sources_run += 1;
                 let devices = booster::collect_installed_devices();
+                installed = installed.max(devices.len());
                 if devices.is_empty() {
                     errors.push("Driver Booster: не удалось получить список устройств".to_owned());
                 } else {
@@ -517,17 +424,6 @@ impl App {
         self.work_log_start = self.logs.len();
         self.note("Установка запущена с правами администратора.".to_owned());
         let tx = self.tx.clone();
-        if self.demo {
-            thread::spawn(move || {
-                for item in selected {
-                    let _ = tx.send(Message::Log(format!("Скачивание: {}…", item.title)));
-                    thread::sleep(Duration::from_millis(900));
-                    let _ = tx.send(Message::Log(format!("{} — установлен", item.title)));
-                }
-                let _ = tx.send(Message::Finished { reboot: false });
-            });
-            return;
-        }
         let ids: Vec<String> = selected.iter().filter(|d| d.origin == Origin::WindowsUpdate).map(|d| d.id.clone()).collect();
         let updates: Vec<booster::DriverUpdate> = selected.iter().filter_map(|d| d.update.clone()).collect();
         let backup = self.backup;
@@ -582,7 +478,6 @@ impl App {
 
     fn backup_now(&mut self, now: f64) {
         self.show_toast(now, "Создание резервной копии драйверов…");
-        if self.demo { return; }
         let tx = self.tx.clone();
         let dir = data_dir();
         thread::spawn(move || match drivers::backup_all(&dir) {
@@ -631,7 +526,8 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
         let p = ui.painter().clone();
-        text(&p, tb.center(), Align2::CENTER_CENTER, "ThodDriver", 15.0, Color32::from_rgb(120, 122, 128));
+        p.rect_filled(tb, 0.0, Color32::from_rgb(38, 38, 38));
+        p.line_segment([pos2(tb.left(), tb.bottom() - 0.5), pos2(tb.right(), tb.bottom() - 0.5)], Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)));
 
         // кнопки окна
         let bw = 46.0;
@@ -673,23 +569,29 @@ impl App {
         let gr = ui.interact(gear, Id::new("gear"), Sense::click());
         let gh = ctx.animate_bool_with_time(Id::new("gear_h"), gr.hovered(), 0.15);
         p.rect_filled(gear, 0.0, Color32::from_rgb(58, 58, 58).gamma_multiply(gh));
-        draw_gear(&p, gear.center(), Color32::from_rgb(190, 190, 195).lerp_to_gamma(Color32::WHITE, gh));
+        draw_icon(&p, self.icons.id(Icon::Gear), gear.center(), 22.0, 0.82 + 0.18 * gh);
         if gr.clicked() { self.settings_open = !self.settings_open; self.menu = None; }
 
-        // стрелка «назад»
+        // логотип, название и стрелка «назад»
+        let mut left = tb.left() + 12.0;
         let can_back = self.screen == Screen::List || (self.screen == Screen::Work && self.state == State::Done);
         if can_back {
-            let back = Rect::from_min_size(tb.min, vec2(bw, TITLE_H));
+            let back = Rect::from_min_size(pos2(left, tb.top() + 6.0), vec2(32.0, TITLE_H - 12.0));
             let r = ui.interact(back, Id::new("back"), Sense::click());
             let h = ctx.animate_bool_with_time(Id::new("back_h"), r.hovered(), 0.12);
-            p.rect_filled(back, 0.0, Color32::from_rgb(58, 58, 58).gamma_multiply(h));
+            p.rect_filled(back, 4.0, Color32::from_rgb(58, 58, 58).gamma_multiply(h));
             let c = back.center();
             let st = Stroke::new(1.8_f32, Color32::from_rgb(200, 200, 205).lerp_to_gamma(Color32::WHITE, h));
             p.line_segment([pos2(c.x - 8.0, c.y), pos2(c.x + 8.0, c.y)], st);
             p.line_segment([pos2(c.x - 8.0, c.y), pos2(c.x - 3.0, c.y - 5.0)], st);
             p.line_segment([pos2(c.x - 8.0, c.y), pos2(c.x - 3.0, c.y + 5.0)], st);
             if r.clicked() { self.go_home(); }
+            left += 40.0;
         }
+        draw_icon(&p, self.icons.id(Icon::App), pos2(left + 11.0, tb.center().y), 23.0, 1.0);
+        let name = text(&p, pos2(left + 30.0, tb.center().y), Align2::LEFT_CENTER, "ThodDriver", 14.5, TEXT);
+        text(&p, pos2(name.right() + 7.0, tb.center().y + 0.5), Align2::LEFT_CENTER, env!("CARGO_PKG_VERSION"), 11.0, Color32::from_rgb(125, 128, 135));
+        text(&p, tb.center(), Align2::CENTER_CENTER, "Драйверы устройств и игровые компоненты", 12.0, Color32::from_rgb(130, 132, 138));
     }
 
     fn go_home(&mut self) {
@@ -778,7 +680,8 @@ impl App {
             p.circle_filled(center, 50.0 * sc, Color32::from_rgb(44, 44, 44).gamma_multiply(k));
             p.circle_filled(center, 41.0 * sc, Color32::from_rgb(58, 58, 58).lerp_to_gamma(Color32::from_rgb(84, 84, 90), h).gamma_multiply(k));
             p.circle_filled(center, 37.0 * sc, Color32::from_rgb(33, 33, 33).gamma_multiply(k));
-            if cat == Category::Device { draw_monitor(&p, center + vec2(0.0, 1.0), 1.15 * sc, Color32::from_rgb(150, 152, 158), k) } else { draw_gamepad(&p, center, k) }
+            let side_icon = if cat == Category::Device { Icon::Display } else { Icon::Gamepad };
+            draw_icon(&p, self.icons.id(side_icon), center + vec2(0.0, 1.0), 36.0 * sc, k);
             let pop = ease_out_back(ctx.animate_bool_with_time(sid.with("b"), count > 0 && self.scanned, 0.45));
             if pop > 0.01 {
                 let bc = center + vec2(28.0, -30.0);
@@ -876,7 +779,8 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(avail.max(80.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             for (order, &i) in visible.iter().enumerate() {
-                if let Some(a) = draw_row(ui, &mut self.candidates[i], order, now, opened, live, k) { act = Some((i, a)); }
+                let texture = self.icons.id(self.candidates[i].icon);
+                if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, order, now, opened, live, k) { act = Some((i, a)); }
                 ui.add_space(10.0);
             }
             ui.add_space(6.0);
@@ -1079,7 +983,7 @@ impl App {
 }
 
 /// Рисует одну строку списка. Возвращает действие, если на строке нажали кнопку.
-fn draw_row(ui: &mut Ui, d: &mut Item, order: usize, now: f64, opened: f64, live: bool, k_screen: f32) -> Option<RowAct> {
+fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: usize, now: f64, opened: f64, live: bool, k_screen: f32) -> Option<RowAct> {
     let ctx = ui.ctx().clone();
     let w = ui.available_width();
     let eid = Id::new(("row", &d.id));
@@ -1103,7 +1007,7 @@ fn draw_row(ui: &mut Ui, d: &mut Item, order: usize, now: f64, opened: f64, live
     if cb.clicked() { d.selected = !d.selected; }
     else if body.clicked() { d.selected = !d.selected; }
 
-    draw_icon(&p, pos2(main.left() + 76.0, main.center().y), 34.0, d.icon, k);
+    draw_icon(&p, texture, pos2(main.left() + 76.0, main.center().y), 32.0, k);
 
     let tx = main.left() + 112.0;
     let r1 = text(&p, pos2(tx, main.top() + 17.0), Align2::LEFT_CENTER, &d.group, 15.5, TEXT.gamma_multiply(k));
@@ -1213,18 +1117,14 @@ impl eframe::App for App {
 }
 
 fn icon() -> Arc<egui::IconData> {
-    let size = 32;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let pixel = (y * size + x) * 4;
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let color = if d < 11.0 && d > 8.0 { [238, 50, 46, 255] } else if d <= 8.0 { [30, 30, 30, 255] } else { [34, 34, 34, 255] };
-            rgba[pixel..pixel + 4].copy_from_slice(&color);
+    match image::load_from_memory(include_bytes!("../assets/app-icon.png")) {
+        Ok(image) => {
+            let rgba = image.to_rgba8();
+            let (width, height) = (rgba.width(), rgba.height());
+            Arc::new(egui::IconData { rgba: rgba.into_raw(), width, height })
         }
+        Err(_) => Arc::new(egui::IconData { rgba: vec![0; 32 * 32 * 4], width: 32, height: 32 }),
     }
-    Arc::new(egui::IconData { rgba, width: size as u32, height: size as u32 })
 }
 
 fn main() -> eframe::Result<()> {

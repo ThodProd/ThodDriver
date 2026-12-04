@@ -31,7 +31,7 @@ jobs:
           Copy-Item hub/manifest.json "$stage/manifest.json"
           Copy-Item target/release/ThodDriver.exe "$stage/app/ThodDriver.exe"
           git clone --depth 1 https://github.com/ThodProd/ThodHUB.git "$env:RUNNER_TEMP/ThodHUB"
-          & "$env:RUNNER_TEMP/ThodHUB/scripts/package-module.ps1" -PackageDirectory $stage -Repository ThodProd/ThodDriver -OutputDirectory dist -Notes 'Новый тёмный интерфейс: главный экран со сканером, список обновлений и экран установки. Поиск и установка через Windows Update и Driver Booster, выбор источника, точка восстановления, резервная копия и установка из папки INF. Программа сразу запрашивает права администратора.'
+          & "$env:RUNNER_TEMP/ThodHUB/scripts/package-module.ps1" -PackageDirectory $stage -Repository ThodProd/ThodDriver -OutputDirectory dist -Notes 'Новый тёмный интерфейс, настоящие иконки Windows и приложений, обновлённая иконка и шапка программы. Поиск и установка драйверов через Windows Update и Driver Booster, выбор источника, точка восстановления, резервная копия и установка из папки INF. Программа сразу запрашивает права администратора.'
       - name: Опубликовать стабильный выпуск
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,4 +41,4 @@ jobs:
           $tag = "hub-v$($manifest.version)"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) { throw "Выпуск $tag уже существует: старые assets заменять нельзя." }
-          gh release create $tag dist/*.zip dist/thodhub-release.json --title $tag --notes 'Новый тёмный интерфейс: главный экран со сканером, список обновлений и экран установки. Поиск и установка через Windows Update и Driver Booster, выбор источника, точка восстановления, резервная копия и установка из папки INF. Программа сразу запрашивает права администратора.'
+          gh release create $tag dist/*.zip dist/thodhub-release.json --title $tag --notes 'Новый тёмный интерфейс, настоящие иконки Windows и приложений, обновлённая иконка и шапка программы. Поиск и установка драйверов через Windows Update и Driver Booster, выбор источника, точка восстановления, резервная копия и установка из папки INF. Программа сразу запрашивает права администратора.'
