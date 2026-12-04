@@ -70,10 +70,6 @@ pub fn path() -> Option<PathBuf> {
     LOGGER.get()?.lock().ok()?.as_ref().map(|logger| logger.path.clone())
 }
 
-pub fn directory() -> Option<PathBuf> {
-    path().and_then(|path| path.parent().map(Path::to_path_buf))
-}
-
 /// Открывает папку журналов или выделяет файл журнала в Проводнике.
 pub fn reveal(select_file: bool) {
     let Some(path) = path() else { return };
