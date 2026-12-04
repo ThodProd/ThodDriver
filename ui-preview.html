@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>ThodDriver — визуал интерфейса</title>
+<style>
+  :root {
+    --accent: #3676e8;
+    --muted:  #767b85;
+    --text:   #1f2328;
+    --line:   #d7d9de;
+    --group:  #d0d4dc;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #eef1f5;
+    font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+    font-size: 13px;
+    color: var(--text);
+  }
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+  }
+
+  /* ---------- окно ---------- */
+  .window {
+    width: 900px;
+    height: 640px;
+    min-width: 720px;
+    background: #ffffff;
+    border: 1px solid #c9ccd3;
+    border-radius: 8px;
+    box-shadow: 0 18px 50px rgba(20, 32, 56, .22), 0 2px 6px rgba(20, 32, 56, .12);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* заголовок окна (как у нативного окна Windows) */
+  .titlebar {
+    height: 32px;
+    flex: 0 0 32px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 6px 0 10px;
+    background: #ffffff;
+    border-bottom: 1px solid #e6e8ec;
+    user-select: none;
+  }
+  .app-icon {
+    width: 16px; height: 16px;
+    border-radius: 2px;
+    background: var(--accent);
+    box-shadow: inset 0 0 0 3px #f2f6fc;
+  }
+  .titlebar .name { font-size: 12px; color: #3a3f47; }
+  .titlebar .spacer { flex: 1; }
+  .win-buttons { display: flex; height: 100%; }
+  .win-buttons button {
+    width: 44px; height: 100%;
+    border: 0; background: transparent;
+    font-size: 12px; color: #3a3f47;
+    cursor: default;
+  }
+  .win-buttons button:hover { background: #eceff3; }
+  .win-buttons button.close:hover { background: #e81123; color: #fff; }
+
+  /* ---------- содержимое ---------- */
+  .content {
+    flex: 1;
+    padding: 8px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .space-8  { height: 8px; }
+  .space-18 { height: 18px; }
+  .space-4  { height: 4px; }
+  .space-6  { height: 6px; }
+
+  .header { display: flex; align-items: flex-end; gap: 12px; }
+  .header .titles { flex: 1; min-width: 0; }
+  .h1 { font-size: 28px; font-weight: 700; line-height: 1.15; letter-spacing: -.2px; }
+  .status { margin-top: 3px; color: var(--muted); }
+
+  hr.sep { border: 0; border-top: 1px solid var(--line); margin: 0; }
+
+  button.primary {
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.primary:hover:not(:disabled) { background: #2f68d0; }
+  button.primary:disabled { background: #a9c1ee; border-color: #a9c1ee; cursor: default; }
+
+  button.plain {
+    background: #f2f3f5;
+    color: var(--text);
+    border: 1px solid #c9ccd3;
+    border-radius: 3px;
+    padding: 4px 10px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button.plain:hover:not(:disabled) { background: #e8eaee; }
+  button.plain:disabled { color: #a2a6ad; background: #f5f6f8; cursor: default; }
+
+  #scan-btn { min-width: 180px; height: 36px; }
+  #install-btn { min-width: 210px; height: 36px; }
+
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+  .row .grow { flex: 1; }
+
+  /* чипы источника */
+  .chips { display: flex; align-items: center; gap: 2px; }
+  .chips .label { margin-right: 4px; }
+  .chip {
+    padding: 3px 8px;
+    border-radius: 2px;
+    cursor: pointer;
+    color: var(--text);
+    user-select: none;
+  }
+  .chip:hover { background: #e9ecf1; }
+  .chip.active { background: var(--accent); color: #fff; }
+
+  /* чекбоксы */
+  .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  .check input { display: none; }
+  .check .box {
+    width: 14px; height: 14px;
+    border: 1px solid #8f949c;
+    border-radius: 2px;
+    background: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    line-height: 1;
+    color: transparent;
+  }
+  .check input:checked + .box { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .check .txt { color: var(--text); }
+
+  /* список драйверов */
+  .list {
+    height: 290px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 4px;
+  }
+  .list::-webkit-scrollbar { width: 10px; }
+  .list::-webkit-scrollbar-thumb { background: #c3c6cc; border-radius: 6px; border: 2px solid #fff; }
+  .list::-webkit-scrollbar-track { background: transparent; }
+
+  .item {
+    border: 1px solid var(--group);
+    border-radius: 4px;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .item .title { font-weight: 600; }
+  .item .meta { color: var(--muted); margin-top: 2px; word-break: break-word; }
+
+  .empty {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+  }
+
+  /* поле папки */
+  input.text {
+    width: 270px;
+    height: 26px;
+    padding: 0 7px;
+    font: inherit;
+    border: 1px solid #b9bdc5;
+    border-radius: 3px;
+    outline: none;
+  }
+  input.text:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(54,118,232,.25); }
+  input.text::placeholder { color: #a6abb3; }
+
+  .muted { color: var(--muted); }
+  .small { font-size: 11px; }
+
+  .log-path { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 560px; }
+
+  /* журнал */
+  .log-head {
+    display: flex; align-items: center; gap: 6px;
+    padding: 3px 0; cursor: pointer; user-select: none;
+  }
+  .log-head .tri { font-size: 9px; color: #555; width: 10px; }
+  .log-box {
+    height: 130px;
+    overflow-y: auto;
+    border: 1px solid #e2e4e8;
+    border-radius: 3px;
+    background: #fbfbfc;
+    padding: 6px 8px;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .log-box div { white-space: pre-wrap; word-break: break-word; }
+  .log-box .ok { color: #1d7a3a; }
+  .log-box .err { color: #b42318; }
+
+  .caption { font-size: 12px; color: #7d8492; }
+</style>
+</head>
+<body>
+
+<div class="window">
+  <div class="titlebar">
+    <span class="app-icon"></span>
+    <span class="name">ThodDriver</span>
+    <span class="spacer"></span>
+    <span class="win-buttons">
+      <button title="Свернуть">&#xE921;</button>
+      <button title="Развернуть">&#xE922;</button>
+      <button class="close" title="Закрыть">&#xE8BB;</button>
+    </span>
+  </div>
+
+  <div class="content">
+    <div class="space-8"></div>
+
+    <!-- шапка -->
+    <div class="header">
+      <div class="titles">
+        <div class="h1">Драйверы</div>
+        <div class="status" id="status">Выберите обновления для установки.</div>
+      </div>
+      <button class="primary" id="scan-btn">Проверить обновления</button>
+    </div>
+
+    <div class="space-18"></div>
+    <hr class="sep">
+    <div class="space-8"></div>
+
+    <!-- источник -->
+    <div class="row">
+      <div class="chips" id="chips">
+        <span class="label">Источник:</span>
+        <span class="chip active" data-src="both">Оба</span>
+        <span class="chip" data-src="booster">Driver Booster</span>
+        <span class="chip" data-src="wua">Windows Update</span>
+      </div>
+    </div>
+
+    <div class="space-4"></div>
+
+    <!-- опции -->
+    <div class="row">
+      <label class="check"><input type="checkbox" checked><span class="box">✓</span><span class="txt">Создать точку восстановления</span></label>
+      <label class="check"><input type="checkbox" checked id="backup-box"><span class="box">✓</span><span class="txt">Сохранить резервную копию</span></label>
+      <button class="plain" id="select-all">Выбрать все</button>
+      <button class="plain" id="select-none">Снять выбор</button>
+    </div>
+
+    <div class="space-8"></div>
+
+    <!-- список -->
+    <div class="list" id="list">
+      <div class="item" data-src="booster">
+        <label class="check"><input type="checkbox" class="pick" checked><span class="box">✓</span></label>
+        <div>
+          <div class="title">Intel(R) Management Engine Interface #1</div>
+          <div class="meta">2630.10.15.0 → 2630.10.15.0 · 2026-09-16 · Driver Booster</div>
+        </div>
+      </div>
+
+      <div class="item" data-src="booster">
+        <label class="check"><input type="checkbox" class="pick" checked><span class="box">✓</span></label>
+        <div>
+          <div class="title">Intel(R) Wi-Fi 6E AX211 160MHz</div>
+          <div class="meta">23.60.1.2 → 24.80.0.2 · 2026-09-16 · Driver Booster</div>
+        </div>
+      </div>
+
+      <div class="item" data-src="booster">
+        <label class="check"><input type="checkbox" class="pick" checked><span class="box">✓</span></label>
+        <div>
+          <div class="title">Realtek PCIe GbE Family Controller</div>
+          <div class="meta">1168.14.1124.2024 → 1168.31.603.2026 · 2026-09-16 · Driver Booster</div>
+        </div>
+      </div>
+
+      <div class="item" data-src="wua">
+        <label class="check"><input type="checkbox" class="pick"><span class="box">✓</span></label>
+        <div>
+          <div class="title">Intel Corporation - Display - 31.0.101.5333</div>
+          <div class="meta">Display · Intel Corporation · 2026-11-20 · Windows Update</div>
+        </div>
+      </div>
+
+      <div class="item" data-src="wua">
+        <label class="check"><input type="checkbox" class="pick"><span class="box">✓</span></label>
+        <div>
+          <div class="title">NVIDIA - Display - 32.0.15.6636</div>
+          <div class="meta">Display · NVIDIA · 2026-11-18 · Windows Update</div>
+        </div>
+      </div>
+
+      <div class="item" data-src="booster">
+        <label class="check"><input type="checkbox" class="pick"><span class="box">✓</span></label>
+        <div>
+          <div class="title">OX16C95x Communications port</div>
+          <div class="meta">PORTS · NUVOTON TECHNOLOGY CORPORATION · 2024-03-29 · 1.2.2020.1225 → 1.2.2020.1225 · Driver Booster</div>
+        </div>
+      </div>
+    </div>
+
+    <hr class="sep">
+    <div class="space-8"></div>
+
+    <!-- папка с INF -->
+    <div class="row">
+      <span>Папка с INF:</span>
+      <input class="text" id="inf" type="text" placeholder="C:\Drivers">
+      <button class="plain" id="inf-btn" disabled>Установить из папки</button>
+    </div>
+
+    <div class="space-8"></div>
+
+    <!-- итог -->
+    <div class="row">
+      <span class="muted">Установлено драйверов: 185</span>
+      <span class="grow"></span>
+      <button class="primary" id="install-btn">Установить выбранное (3)</button>
+    </div>
+
+    <div class="space-8"></div>
+
+    <!-- журнал -->
+    <div class="row" style="gap:6px;">
+      <span class="log-path" title="C:\Users\Thod\AppData\Local\ThodHUB\Data\thoddriver\logs\driver-2026-12-04-10-37-56-506.log">Диагностический журнал: C:\Users\Thod\AppData\Local\ThodHUB\Data\thoddriver\logs\latest.txt</span>
+      <button class="plain" style="padding:2px 8px;font-size:11px;">Открыть журнал</button>
+      <button class="plain" style="padding:2px 8px;font-size:11px;">Открыть папку</button>
+    </div>
+
+    <div class="log-head" id="log-head">
+      <span class="tri">▼</span>
+      <span>Журнал операции</span>
+    </div>
+    <div class="log-box" id="log-box">
+      <div>Поиск обновлений: Оба источника.</div>
+      <div>Windows Update: найдено обновлений 2.</div>
+      <div>Driver Booster: устройств 185, найдено обновлений 11.</div>
+      <div>Найдено обновлений: 13</div>
+    </div>
+  </div>
+</div>
+
+<div class="caption">Макет интерфейса ThodDriver 0.3.0 — размер окна 900 × 640 (минимум 720 × 520)</div>
+
+<script>
+  const statusEl = document.getElementById('status');
+  const list = document.getElementById('list');
+  const installBtn = document.getElementById('install-btn');
+  const scanBtn = document.getElementById('scan-btn');
+  const logBox = document.getElementById('log-box');
+  const chips = [...document.querySelectorAll('#chips .chip')];
+  const items = [...document.querySelectorAll('.item')];
+  let busy = false;
+
+  function log(line, cls) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    if (cls) div.className = cls;
+    logBox.appendChild(div);
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  function selected() {
+    return items.filter(i => i.querySelector('.pick').checked);
+  }
+
+  function refresh() {
+    const n = selected().length;
+    installBtn.textContent = `Установить выбранное (${n})`;
+    installBtn.disabled = busy || n === 0;
+  }
+
+  function applySource() {
+    const active = document.querySelector('#chips .chip.active').dataset.src;
+    items.forEach(item => {
+      const src = item.dataset.src;
+      item.style.display = (active === 'both' || active === src) ? '' : 'none';
+    });
+    refresh();
+  }
+
+  chips.forEach(chip => chip.addEventListener('click', () => {
+    chips.forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    applySource();
+  }));
+
+  list.addEventListener('change', e => {
+    if (e.target.classList.contains('pick')) refresh();
+  });
+
+  document.getElementById('select-all').addEventListener('click', () => {
+    items.forEach(i => { if (i.style.display !== 'none') i.querySelector('.pick').checked = true; });
+    refresh();
+  });
+
+  document.getElementById('select-none').addEventListener('click', () => {
+    items.forEach(i => { i.querySelector('.pick').checked = false; });
+    refresh();
+  });
+
+  scanBtn.addEventListener('click', () => {
+    if (busy) return;
+    busy = true;
+    scanBtn.disabled = true;
+    statusEl.textContent = 'Идёт поиск доступных драйверов…';
+    log('Поиск обновлений: ' + document.querySelector('#chips .chip.active').textContent + '.');
+    setTimeout(() => {
+      log('Windows Update: найдено обновлений 2.');
+      log('Driver Booster: устройств 185, найдено обновлений 11.');
+      log('Найдено обновлений: ' + items.length);
+      statusEl.textContent = 'Выберите обновления для установки.';
+      busy = false;
+      scanBtn.disabled = false;
+      refresh();
+    }, 900);
+  });
+
+  installBtn.addEventListener('click', () => {
+    if (busy) return;
+    const picks = selected();
+    if (!picks.length) return;
+    busy = true;
+    scanBtn.disabled = true;
+    refresh();
+    statusEl.textContent = 'Скачивание и установка драйверов…';
+    log('Установка запущена с правами администратора.');
+    if (document.getElementById('backup-box').checked) {
+      log('Создание резервной копии драйверов…');
+      log('Создание точки восстановления…');
+    }
+    log(`Driver Booster: скачивание и установка ${picks.length} драйверов…`);
+    picks.forEach((item, index) => {
+      const title = item.querySelector('.title').textContent;
+      setTimeout(() => {
+        log('Скачивание: ' + title + '…');
+      }, 300 + index * 500);
+      setTimeout(() => {
+        log(title + ' — установлен', 'ok');
+        if (index === picks.length - 1) {
+          log('Операция завершена.', 'ok');
+          statusEl.textContent = 'Готово.';
+          busy = false;
+          scanBtn.disabled = false;
+          refresh();
+        }
+      }, 700 + index * 500);
+    });
+  });
+
+  const inf = document.getElementById('inf');
+  const infBtn = document.getElementById('inf-btn');
+  inf.addEventListener('input', () => { infBtn.disabled = busy || inf.value.trim() === ''; });
+
+  document.getElementById('log-head').addEventListener('click', () => {
+    const hidden = logBox.style.display === 'none';
+    logBox.style.display = hidden ? '' : 'none';
+    document.querySelector('#log-head .tri').textContent = hidden ? '▼' : '▶';
+  });
+
+  refresh();
+</script>
+</body>
+</html>

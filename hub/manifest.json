@@ -1,10 +1,11 @@
-{
+﻿{
   "schemaVersion": 1,
   "hubApi": 1,
   "id": "thoddriver",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "platform": "win-x64",
   "mode": "standalone",
+  "requiresElevation": true,
   "launch": {
     "executable": "app/ThodDriver.exe",
     "arguments": []
