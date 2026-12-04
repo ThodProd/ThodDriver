@@ -146,9 +146,33 @@ impl Item {
 enum Message {
     Scan { token: u64, drivers: Vec<Item>, installed: usize, time: String },
     Progress { token: u64, percent: f32, stage: String },
+    UpdateProgress { token: u64, phase: RunPhase, percent: f32, done: u64, total: u64, speed: f64, current: Option<String>, index: usize, count: usize },
+    UpdateStatus { token: u64, id: String, status: RunStatus },
+    UpdateDone { token: u64, reboot: bool, failed: usize, canceled: bool },
     Log(String),
     Finished { reboot: bool },
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunStatus { Running, Installed, Restart, Failed }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunPhase { Download, Install, Failed, Finished }
+
+struct UpdateSession {
+    phase: RunPhase,
+    percent: f32,
+    speed: f64,
+    done_bytes: u64,
+    total_bytes: u64,
+    index: usize,
+    count: usize,
+    statuses: HashMap<String, RunStatus>,
+    auto_reboot: bool,
+    cancel: Arc<AtomicBool>,
+    failed: usize,
+    reboot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -244,6 +268,10 @@ struct App {
     menu_leave: Option<f64>,
     settings_open: bool,
     toast: Option<(String, f64)>,
+    run: Option<UpdateSession>,
+    run_token: u64,
+    auto_reboot: bool,
+    rescan_at: Option<f64>,
     icons: IconSet,
 }
 
@@ -372,6 +400,34 @@ fn draw_gamepad(p: &Painter, c: Pos2, k: f32) {
     p.circle_filled(c + vec2(12.5, -2.0), 2.4, dark);
 }
 
+/// Облачко со стрелкой вниз — индикатор скачивания в шапке обновления.
+fn draw_cloud(p: &Painter, c: Pos2, t: f32, k: f32) {
+    let color = Color32::from_rgb(122, 174, 255).gamma_multiply(k);
+    let bob = (t * 2.4).sin() * 1.5;
+    let cc = c + vec2(0.0, bob - 2.0);
+    p.circle_filled(cc + vec2(-9.0, 3.0), 8.5, color);
+    p.circle_filled(cc + vec2(0.0, -3.0), 11.5, color);
+    p.circle_filled(cc + vec2(10.0, 4.0), 8.0, color);
+    p.rect_filled(Rect::from_center_size(cc + vec2(0.0, 6.0), vec2(29.0, 9.0)), 4.5, color);
+    let dark = Color32::from_rgb(32, 42, 58).gamma_multiply(k);
+    let a = cc + vec2(0.0, 5.0 + (t * 2.6).cos() * 1.2);
+    p.line_segment([a + vec2(0.0, -6.0), a + vec2(0.0, 5.5)], Stroke::new(3.2_f32, dark));
+    p.line_segment([a + vec2(-4.5, 1.0), a + vec2(0.0, 6.0)], Stroke::new(3.2_f32, dark));
+    p.line_segment([a + vec2(4.5, 1.0), a + vec2(0.0, 6.0)], Stroke::new(3.2_f32, dark));
+}
+
+/// Размер в байтах в компактном виде: «12.4 МБ».
+fn pretty_size(bytes: u64) -> String {
+    let units = ["Б", "КБ", "МБ", "ГБ"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{value:.0} {}", units[unit]) } else { format!("{value:.1} {}", units[unit]) }
+}
+
 fn draw_gear(p: &Painter, c: Pos2, color: Color32) {
     // классическая шестерёнка: толстое кольцо и восемь скруглённых зубьев.
     // Толщины подобраны так, чтобы силуэт читался даже на 22 пикселях.
@@ -453,10 +509,10 @@ impl App {
         let icons = IconSet::load(&cc.egui_ctx);
         Self {
             state: State::Idle, screen: Screen::Home, tx, rx, candidates: Vec::new(), installed_count: 0, logs: Vec::new(), work_log_start: 0,
-            backup: true, restore_point: true, inf_folder: String::new(), reboot: false, source: SourceChoice::Both,
+            backup: true, restore_point: true, inf_folder: String::new(), reboot: false, source: SourceChoice::Booster,
             ignored: load_ignored(), scanned: false, filter: None, search: String::new(), search_open: false, search_focus: false, last_scan: load_last_scan(),
             scan_progress: 0.0, scan_target: 0.0, scan_stage: String::new(), scan_token: 0, scan_cancel: Arc::new(AtomicBool::new(false)), list_opened: 0.0, menu: None, menu_leave: None,
-            settings_open: false, toast: None, icons,
+            settings_open: false, toast: None, run: None, run_token: 0, auto_reboot: false, rescan_at: None, icons,
         }
     }
 
@@ -588,46 +644,159 @@ impl App {
         self.install_list(selected);
     }
 
+    /// Красная кнопка «Отмена» во время скачивания/установки.
+    fn stop_update(&mut self, now: f64) {
+        if let Some(run) = &self.run { run.cancel.store(true, Ordering::SeqCst); }
+        self.run_token = self.run_token.wrapping_add(1);
+        self.run = None;
+        self.rescan_at = None;
+        self.state = State::Ready;
+        self.note("Обновление остановлено пользователем.".to_owned());
+        self.show_toast(now, "Обновление остановлено");
+    }
+
+    fn reboot_now(&mut self, now: f64) {
+        self.note("Перезагрузка компьютера по запросу пользователя.".to_owned());
+        self.show_toast(now, "Перезагрузка компьютера…");
+        let _ = std::process::Command::new("shutdown").args(["/r", "/t", "0"]).spawn();
+    }
+
     fn install_list(&mut self, selected: Vec<Item>) {
         if selected.is_empty() { return; }
-        self.screen = Screen::Work;
+        self.screen = Screen::List;
         self.state = State::Installing;
         self.menu = None;
+        self.menu_leave = None;
+        self.search_open = false;
+        self.search.clear();
+        self.rescan_at = None;
         self.work_log_start = self.logs.len();
-        self.note("Установка запущена с правами администратора.".to_owned());
+        self.run_token = self.run_token.wrapping_add(1);
+        let token = self.run_token;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let count = selected.len();
+        self.run = Some(UpdateSession {
+            phase: RunPhase::Download,
+            percent: 0.0,
+            speed: 0.0,
+            done_bytes: 0,
+            total_bytes: 0,
+            index: 0,
+            count,
+            statuses: HashMap::new(),
+            auto_reboot: self.auto_reboot,
+            cancel: cancel.clone(),
+            failed: 0,
+            reboot: false,
+        });
+        self.note(format!("Пакетное обновление: выбрано {count} {}.", plural(count, "драйвер", "драйвера", "драйверов")));
         let tx = self.tx.clone();
-        let ids: Vec<String> = selected.iter().filter(|d| d.origin == Origin::WindowsUpdate).map(|d| d.id.clone()).collect();
-        let updates: Vec<booster::DriverUpdate> = selected.iter().filter_map(|d| d.update.clone()).collect();
+        let wua_ids: Vec<(String, String)> = selected.iter().filter(|d| d.origin == Origin::WindowsUpdate).map(|d| (d.id.clone(), d.title.clone())).collect();
+        let updates: Vec<(String, booster::DriverUpdate)> = selected.iter().filter_map(|d| d.update.clone().map(|update| (d.id.clone(), update))).collect();
         let backup = self.backup;
         let restore_point = self.restore_point;
         let data_dir = data_dir();
         thread::spawn(move || {
-            let log = |message: String| { let _ = tx.send(Message::Log(message)); };
-            if restore_point { log("Создание точки восстановления…".to_owned()); if let Err(error) = drivers::restore_point() { log(format!("Точка восстановления не создана: {error}")); } }
-            if backup { log("Создание резервной копии драйверов…".to_owned()); match drivers::backup_all(&data_dir) { Ok(path) => log(format!("Резервная копия: {path}")), Err(error) => log(format!("Резервная копия не создана: {error}")) } }
-            let mut reboot = false;
-            if !ids.is_empty() {
-                log(format!("Windows Update: установка {} драйверов…", ids.len()));
-                let mut progress = |message: String| log(message);
-                match wua::install(&ids, &mut progress) {
-                    Ok(required) => reboot |= required,
-                    Err(error) => log(format!("Ошибка установки Windows Update: {error}")),
+            let total = updates.len() + wua_ids.len();
+            let stopped = || cancel.load(Ordering::SeqCst);
+            if restore_point {
+                let _ = tx.send(Message::Log("Создание точки восстановления…".to_owned()));
+                if let Err(error) = drivers::restore_point() { let _ = tx.send(Message::Log(format!("Точка восстановления не создана: {error}"))); }
+            }
+            if backup {
+                let _ = tx.send(Message::Log("Создание резервной копии драйверов…".to_owned()));
+                match drivers::backup_all(&data_dir) {
+                    Ok(path) => { let _ = tx.send(Message::Log(format!("Резервная копия: {path}"))); }
+                    Err(error) => { let _ = tx.send(Message::Log(format!("Резервная копия не создана: {error}"))); }
                 }
             }
-            if !updates.is_empty() {
-                log(format!("Driver Booster: скачивание и установка {} драйверов…", updates.len()));
-                let results = booster::install_updates(&updates, &mut |message| log(message));
-                for result in &results {
-                    let title = if result.name.is_empty() { &result.dev_id } else { &result.name };
-                    match (&result.error, result.install_code) {
-                        (Some(error), _) => log(format!("{title} — {error}")),
-                        (None, Some(0)) => log(format!("{title} — установлен")),
-                        (None, Some(code)) => log(format!("{title} — ошибка установки, код {code}")),
-                        (None, None) => log(format!("{title} — скачан, установка не выполнялась")),
+            let mut reboot = false;
+            let mut failed = 0usize;
+            let mut done = 0usize;
+            let download_dir = data_dir.join("Download");
+
+            for (id, update) in updates.iter() {
+                if stopped() { break; }
+                let title = if update.name.is_empty() { update.dev_id.clone() } else { update.name.clone() };
+                let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Running });
+                let _ = tx.send(Message::UpdateProgress {
+                    token, phase: RunPhase::Download, percent: done as f32 / total.max(1) as f32,
+                    done: 0, total: 0, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                });
+                let _ = tx.send(Message::Log(format!("Скачивание: {title}…")));
+                let path = booster::download_driver_with_progress(update, &download_dir, 300, &mut |p| {
+                    let frac = if p.total > 0 { (p.written as f64 / p.total as f64) as f32 } else { 0.0 };
+                    let percent = ((done as f32 + frac) / total.max(1) as f32).clamp(0.0, 1.0);
+                    let _ = tx.send(Message::UpdateProgress {
+                        token, phase: RunPhase::Download, percent, done: p.written, total: p.total,
+                        speed: p.speed, current: Some(id.clone()), index: done + 1, count: total,
+                    });
+                });
+                if stopped() { break; }
+                match path {
+                    Some(path) => {
+                        let _ = tx.send(Message::Log(format!("Скачано: {}", path.display())));
+                        let _ = tx.send(Message::UpdateProgress {
+                            token, phase: RunPhase::Install, percent: done as f32 / total.max(1) as f32,
+                            done: 0, total: 0, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                        });
+                        let code = booster::install_driver(&path, true, 600);
+                        let need_reboot = code == 3010 || code == 1641;
+                        if code == 0 || need_reboot {
+                            reboot |= need_reboot;
+                            let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: if need_reboot { RunStatus::Restart } else { RunStatus::Installed } });
+                            let _ = tx.send(Message::Log(format!("{title} — {}", if need_reboot { "требуется перезагрузка" } else { "установлен" })));
+                        } else {
+                            failed += 1;
+                            let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Failed });
+                            let _ = tx.send(Message::Log(format!("{title} — ошибка установки, код {code}")));
+                        }
+                    }
+                    None => {
+                        failed += 1;
+                        let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Failed });
+                        let _ = tx.send(Message::Log(format!("{title} — не удалось скачать")));
                     }
                 }
+                done += 1;
+                let _ = tx.send(Message::UpdateProgress {
+                    token, phase: RunPhase::Install, percent: (done as f32 / total.max(1) as f32).clamp(0.0, 1.0),
+                    done: done as u64, total: total as u64, speed: 0.0, current: None, index: done, count: total,
+                });
             }
-            let _ = tx.send(Message::Finished { reboot });
+
+            for (id, title) in wua_ids.iter() {
+                if stopped() { break; }
+                let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Running });
+                let _ = tx.send(Message::UpdateProgress {
+                    token, phase: RunPhase::Install, percent: done as f32 / total.max(1) as f32,
+                    done: done as u64, total: total as u64, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                });
+                let result = {
+                    let mut progress = |message: String| { let _ = tx.send(Message::Log(message)); };
+                    wua::install(std::slice::from_ref(id), &mut progress)
+                };
+                match result {
+                    Ok(required) => {
+                        reboot |= required;
+                        let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: if required { RunStatus::Restart } else { RunStatus::Installed } });
+                        let _ = tx.send(Message::Log(format!("{title} — {}", if required { "требуется перезагрузка" } else { "установлен" })));
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Failed });
+                        let _ = tx.send(Message::Log(format!("{title} — ошибка: {error}")));
+                    }
+                }
+                done += 1;
+                let _ = tx.send(Message::UpdateProgress {
+                    token, phase: RunPhase::Install, percent: (done as f32 / total.max(1) as f32).clamp(0.0, 1.0),
+                    done: done as u64, total: total as u64, speed: 0.0, current: None, index: done, count: total,
+                });
+            }
+
+            let canceled = stopped();
+            let _ = tx.send(Message::UpdateDone { token, reboot, failed, canceled });
         });
     }
 
@@ -688,10 +857,62 @@ impl App {
                     self.candidates = drivers;
                     self.scanned = true;
                     self.state = State::Ready;
+                    self.run = None;
+                    self.rescan_at = None;
+                    self.reboot = false;
                     self.scan_progress = 1.0;
                     self.scan_target = 1.0;
                     self.scan_stage = "Готово".to_owned();
                     self.open_list(now, None);
+                }
+                Message::UpdateProgress { token, phase, percent, done, total, speed, current, index, count } => {
+                    if token != self.run_token { continue; }
+                    if let Some(run) = &mut self.run {
+                        run.phase = phase;
+                        run.percent = percent.clamp(0.0, 1.0);
+                        run.speed = speed;
+                        run.done_bytes = done;
+                        run.total_bytes = total;
+                        run.index = index;
+                        run.count = count;
+                        if current.is_some() { run.statuses.insert(current.unwrap(), RunStatus::Running); }
+                    }
+                }
+                Message::UpdateStatus { token, id, status } => {
+                    if token != self.run_token { continue; }
+                    if let Some(run) = &mut self.run { run.statuses.insert(id.clone(), status); }
+                    if matches!(status, RunStatus::Installed | RunStatus::Restart) {
+                        if let Some(d) = self.candidates.iter_mut().find(|d| d.id == id) {
+                            d.selected = false;
+                            if !d.new_version.is_empty() { d.current_version = d.new_version.clone(); }
+                        }
+                    }
+                }
+                Message::UpdateDone { token, reboot, failed, canceled } => {
+                    if token != self.run_token { continue; }
+                    self.state = State::Ready;
+                    self.reboot = reboot;
+                    let auto = self.auto_reboot;
+                    if let Some(run) = &mut self.run {
+                        run.phase = if failed > 0 { RunPhase::Failed } else { RunPhase::Finished };
+                        run.percent = 1.0;
+                        run.reboot = reboot;
+                        run.failed = failed;
+                    }
+                    if canceled {
+                        self.run = None;
+                        self.note("Обновление остановлено.".to_owned());
+                        self.show_toast(now, "Обновление остановлено");
+                    } else if failed > 0 {
+                        self.note(format!("Обновление завершено с ошибками: {failed}."));
+                        self.show_toast(now, format!("Не удалось обновить: {failed}"));
+                    } else if reboot {
+                        self.note("Все выбранные драйверы установлены; требуется перезагрузка.".to_owned());
+                        if auto { self.reboot_now(now); }
+                    } else {
+                        self.note("Все выбранные драйверы установлены. Быстрая повторная проверка…".to_owned());
+                        self.rescan_at = Some(now + 2.2);
+                    }
                 }
                 Message::Log(message) => self.note(message),
                 Message::Finished { reboot } => { self.reboot = reboot; self.state = State::Done; self.note("Операция завершена.".to_owned()); }
@@ -763,7 +984,8 @@ impl App {
 
         // логотип, название и стрелка «назад»
         let mut left = tb.left() + 12.0;
-        let can_back = self.screen == Screen::List || (self.screen == Screen::Work && self.state == State::Done);
+        let can_back = (self.screen == Screen::List && !matches!(self.run.as_ref().map(|run| run.phase), Some(RunPhase::Download) | Some(RunPhase::Install)))
+            || (self.screen == Screen::Work && self.state == State::Done);
         if can_back {
             let back = Rect::from_min_size(pos2(left, tb.top() + 6.0), vec2(32.0, TITLE_H - 12.0));
             let r = ui.interact(back, Id::new("back"), Sense::click());
@@ -909,13 +1131,25 @@ impl App {
     fn draw_list(&mut self, ui: &mut Ui, k: f32, live: bool, now: f64) {
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
-        let (head, _) = ui.allocate_exact_size(vec2(w, 88.0), Sense::hover());
+        let phase = self.run.as_ref().map(|run| run.phase);
+        let running = matches!(phase, Some(RunPhase::Download) | Some(RunPhase::Install));
+        let head_h = match phase {
+            Some(RunPhase::Download) | Some(RunPhase::Install) => 126.0,
+            Some(_) => 96.0,
+            None => 88.0,
+        };
+        let (head, _) = ui.allocate_exact_size(vec2(w, head_h), Sense::hover());
         let p = ui.painter().clone();
 
         let dev = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Device).count();
         let game = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Game).count();
         let outdated_total = dev + game;
         let actual_total = self.candidates.iter().filter(|d| d.actual).count();
+        let ui_live = live && !running;
+
+        if phase.is_some() {
+            self.draw_run_header(ui, head, k, live, now);
+        } else {
         let ic = pos2(head.left() + 52.0, head.top() + 44.0);
         let empty = outdated_total == 0;
         p.circle_filled(ic, 26.0, (if empty { Color32::from_rgb(28, 62, 42) } else { Color32::from_rgb(64, 52, 22) }).gamma_multiply(k));
@@ -1037,6 +1271,7 @@ impl App {
         // TextEdit внутри `put` сдвигает курсор родителя; возвращаем его к концу шапки,
         // чтобы появление поиска не дёргало список.
         ui.advance_cursor_after_rect(head);
+        }
 
         // шапка выбора
         let query = self.search.trim().to_lowercase();
@@ -1047,9 +1282,11 @@ impl App {
         let vis_sel = visible.iter().filter(|&&i| self.candidates[i].selected).count();
         let (sel_row, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
         let all_checked = !visible.is_empty() && vis_sel == visible.len();
-        let cb = checkbox(ui, pos2(sel_row.left() + 33.0, sel_row.center().y), all_checked, k, Id::new("sel_all"), live);
+        let cb = checkbox(ui, pos2(sel_row.left() + 33.0, sel_row.center().y), all_checked, k, Id::new("sel_all"), ui_live);
         if cb.clicked() { for &i in &visible { self.candidates[i].selected = !all_checked; } }
-        let label = if query.is_empty() {
+        let label = if running {
+            "Обновление выполняется…".to_owned()
+        } else if query.is_empty() {
             format!("Устарели (всего: {}, выбрано: {})", visible.len(), vis_sel)
         } else {
             format!("Устарели: найдено {} из {}", visible.len(), outdated_total)
@@ -1065,7 +1302,8 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             for (order, &i) in visible.iter().enumerate() {
                 let texture = self.icons.id(self.candidates[i].icon);
-                if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, order, now, opened, live, k) { act = Some((i, a)); }
+                let status = if phase == Some(RunPhase::Failed) { None } else { self.run.as_ref().and_then(|run| run.statuses.get(&self.candidates[i].id).copied()) };
+                if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, order, now, opened, ui_live, k, status, running) { act = Some((i, a)); }
                 ui.add_space(10.0);
             }
             if visible.is_empty() && !query.is_empty() {
@@ -1089,7 +1327,7 @@ impl App {
                 ui.add_space(4.0);
                 for (order, &i) in actual_visible.iter().enumerate() {
                     let texture = self.icons.id(self.candidates[i].icon);
-                    if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, visible.len() + order, now, opened, live, k) { act = Some((i, a)); }
+                    if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, visible.len() + order, now, opened, ui_live, k, None, running) { act = Some((i, a)); }
                     ui.add_space(10.0);
                 }
                 if actual_visible.is_empty() && !query.is_empty() {
@@ -1119,6 +1357,119 @@ impl App {
             }
             None => {}
         }
+    }
+
+    // ───────── Шапка пакетного обновления ─────────
+    fn draw_run_header(&mut self, ui: &mut Ui, head: Rect, k: f32, live: bool, now: f64) {
+        let Some(run) = self.run.as_ref() else { return };
+        let phase = run.phase;
+        let percent = run.percent.clamp(0.0, 1.0);
+        let speed = run.speed;
+        let done_bytes = run.done_bytes;
+        let total_bytes = run.total_bytes;
+        let index = run.index;
+        let count = run.count;
+        let statuses = run.statuses.clone();
+        let reboot = run.reboot;
+        let p = ui.painter().clone();
+        let t = now as f32;
+        let active = matches!(phase, RunPhase::Download | RunPhase::Install);
+        let ic = pos2(head.left() + 52.0, head.top() + if active { 52.0 } else { 46.0 });
+        let tx = ic.x + 46.0;
+
+        match phase {
+            RunPhase::Download | RunPhase::Install => {
+                p.circle_filled(ic, 27.0, Color32::from_rgb(38, 48, 64).gamma_multiply(k));
+                draw_cloud(&p, ic, t, k);
+                let title = if phase == RunPhase::Download {
+                    format!("Скачивание… ({}%)", (percent * 100.0).round() as i32)
+                } else {
+                    format!("Установка… ({}%)", (percent * 100.0).round() as i32)
+                };
+                text(&p, pos2(tx, head.top() + 28.0), Align2::LEFT_CENTER, &title, 22.0, TEXT.gamma_multiply(k));
+                let subtitle = if phase == RunPhase::Download {
+                    let speed_text = format!("{}/с", pretty_size(speed.max(0.0) as u64));
+                    if total_bytes > 0 {
+                        format!("{speed_text}   ·   {} / {}", pretty_size(done_bytes), pretty_size(total_bytes))
+                    } else {
+                        format!("{speed_text}   ·   {}", pretty_size(done_bytes))
+                    }
+                } else {
+                    format!("Установлено {index} из {count}")
+                };
+                text(&p, pos2(tx, head.top() + 56.0), Align2::LEFT_CENTER, &subtitle, 14.0, MUTED.gamma_multiply(k));
+
+                let stop = Rect::from_min_size(pos2(head.right() - 24.0 - 176.0, head.top() + 24.0), vec2(176.0, 40.0));
+                let bar = Rect::from_min_max(pos2(tx, head.top() + 80.0), pos2(stop.left() - 24.0, head.top() + 88.0));
+                p.rect_filled(bar, 4.0, Color32::from_rgb(58, 58, 62).gamma_multiply(k));
+                let fill = (bar.width() * percent).max(0.0);
+                if fill > 0.5 {
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(fill, bar.height())), 4.0, RED.gamma_multiply(k));
+                    p.rect_filled(Rect::from_min_size(bar.min + vec2(0.0, 1.0), vec2(fill.max(1.0), 2.0)), 1.0, Color32::from_rgb(255, 158, 130).gamma_multiply(k * 0.8));
+                }
+
+                let cb = checkbox(ui, pos2(tx + 9.0, head.top() + 108.0), self.auto_reboot, k, Id::new("auto_reboot"), live);
+                if cb.clicked() {
+                    self.auto_reboot = !self.auto_reboot;
+                    if let Some(run) = &mut self.run { run.auto_reboot = self.auto_reboot; }
+                }
+                text(&p, pos2(tx + 28.0, head.top() + 108.0), Align2::LEFT_CENTER, "Автоматически перезагрузить компьютер", 13.0, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
+                if flat_button(ui, stop, Id::new("run_stop"), "Остановить", RED, RED_HOVER, k, live).clicked() {
+                    self.stop_update(now);
+                }
+            }
+            RunPhase::Finished => {
+                p.circle_filled(ic, 24.0, Color32::from_rgb(28, 62, 42).gamma_multiply(k));
+                let st = Stroke::new(2.8_f32, GREEN.gamma_multiply(k));
+                p.line_segment([ic + vec2(-8.0, 1.0), ic + vec2(-2.0, 7.0)], st);
+                p.line_segment([ic + vec2(-2.0, 7.0), ic + vec2(9.0, -6.0)], st);
+                let title = if reboot { "Установка завершена" } else { "Всё обновлено!" };
+                text(&p, pos2(tx, head.top() + 32.0), Align2::LEFT_CENTER, title, 22.0, TEXT.gamma_multiply(k));
+                let subtitle = if reboot {
+                    "Требуется перезагрузка компьютера, чтобы применить изменения."
+                } else {
+                    "Все выбранные драйверы установлены. Идёт повторная проверка…"
+                };
+                text(&p, pos2(tx, head.top() + 62.0), Align2::LEFT_CENTER, subtitle, 14.0, MUTED.gamma_multiply(k));
+                if reboot {
+                    let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 25.0), vec2(190.0, 42.0));
+                    let glow = 0.5 + 0.5 * (t * 2.6).sin();
+                    p.rect_filled(btn.expand(5.0 + 5.0 * glow), 9.0, Color32::from_rgba_unmultiplied(238, 50, 46, (20.0 + 56.0 * glow) as u8).gamma_multiply(k));
+                    if flat_button(ui, btn, Id::new("run_reboot"), "Перезагрузить", RED, RED_HOVER, k, live).clicked() {
+                        self.reboot_now(now);
+                    }
+                }
+            }
+            RunPhase::Failed => {
+                p.circle_filled(ic, 26.0, Color32::from_rgb(64, 52, 22).gamma_multiply(k));
+                p.circle_filled(ic, 17.0, ORANGE.gamma_multiply(k));
+                text(&p, ic, Align2::CENTER_CENTER, "!", 22.0, Color32::from_rgb(40, 34, 14).gamma_multiply(k));
+                text(&p, pos2(tx, head.top() + 32.0), Align2::LEFT_CENTER, "Ошибка обновления!", 22.0, TEXT.gamma_multiply(k));
+                let done = |id: &str| matches!(statuses.get(id), Some(RunStatus::Installed) | Some(RunStatus::Restart));
+                let remain_dev = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Device && !done(&d.id)).count();
+                let remain_game = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Game && !done(&d.id)).count();
+                let body = Color32::from_rgb(200, 202, 208).gamma_multiply(k);
+                let mut segs: Vec<(String, Color32, bool)> = Vec::new();
+                if remain_dev > 0 {
+                    segs.push((remain_dev.to_string(), RED.gamma_multiply(k), false));
+                    segs.push((format!(" {} {}", if remain_dev % 10 == 1 && remain_dev % 100 != 11 { "устаревший" } else { "устаревших" }, plural(remain_dev, "драйвер", "драйвера", "драйверов")), body, false));
+                }
+                if remain_dev > 0 && remain_game > 0 { segs.push((" и ".to_owned(), body, false)); }
+                if remain_game > 0 {
+                    segs.push((remain_game.to_string(), RED.gamma_multiply(k), false));
+                    segs.push((format!(" {} {}", if remain_game % 10 == 1 && remain_game % 100 != 11 { "игровой" } else { "игровых" }, plural(remain_game, "компонент", "компонента", "компонентов")), body, false));
+                }
+                if segs.is_empty() { segs.push(("Повторите попытку обновления.".to_owned(), body, false)); }
+                segments(&p, tx, head.top() + 62.0, 15.0, false, &segs);
+                let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 25.0), vec2(190.0, 42.0));
+                if flat_button(ui, btn, Id::new("run_retry"), "Обновить сейчас", RED, RED_HOVER, k, live).clicked() {
+                    self.run = None;
+                    self.state = State::Ready;
+                    self.install_selected();
+                }
+            }
+        }
+        if live && (active || (phase == RunPhase::Finished && reboot)) { ui.ctx().request_repaint_after(Duration::from_millis(32)); }
     }
 
     // ───────── Экран установки ─────────
@@ -1322,7 +1673,7 @@ impl App {
 }
 
 /// Рисует одну строку списка. Возвращает действие, если на строке нажали кнопку.
-fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: usize, now: f64, opened: f64, live: bool, k_screen: f32) -> Option<RowAct> {
+fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: usize, now: f64, opened: f64, live: bool, k_screen: f32, status: Option<RunStatus>, running: bool) -> Option<RowAct> {
     let ctx = ui.ctx().clone();
     let w = ui.available_width();
     let eid = Id::new(("row", &d.id));
@@ -1336,9 +1687,10 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
     let rect = Rect::from_min_max(pos2(full.left() + 24.0, full.top() + (1.0 - e) * 18.0), pos2(full.right() - 24.0 - 6.0, full.bottom() + (1.0 - e) * 18.0));
     let main = Rect::from_min_size(rect.min, vec2(rect.width(), ROW_H));
     let p = ui.painter().clone();
+    let row_live = live && status.is_none();
 
-    let body = ui.interact(main, eid, if live { Sense::click() } else { Sense::hover() });
-    let hv = ctx.animate_bool_with_time(eid.with("hv"), body.hovered() && live, 0.14);
+    let body = ui.interact(main, eid, if row_live { Sense::click() } else { Sense::hover() });
+    let hv = ctx.animate_bool_with_time(eid.with("hv"), body.hovered() && row_live, 0.14);
     p.rect_filled(rect, 0.0, ROW.lerp_to_gamma(ROW_HOVER, hv).gamma_multiply(k));
 
     // выбор: актуальные драйверы не устанавливаются, поэтому вместо флажка — галочка
@@ -1349,7 +1701,7 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
         p.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.2)], Stroke::new(1.8_f32, col));
         p.line_segment([c + vec2(-1.0, 3.2), c + vec2(4.6, -3.4)], Stroke::new(1.8_f32, col));
     } else {
-        let cb = checkbox(ui, pos2(main.left() + 24.0, main.center().y), d.selected, k, eid.with("cb"), live);
+        let cb = checkbox(ui, pos2(main.left() + 24.0, main.center().y), d.selected, k, eid.with("cb"), row_live);
         if cb.clicked() { d.selected = !d.selected; }
         else if body.clicked() { d.selected = !d.selected; }
     }
@@ -1371,15 +1723,51 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
     }
     text(&p, pos2(tx, main.top() + 35.0), Align2::LEFT_CENTER, &name, 12.5, Color32::from_rgb(172, 175, 182).gamma_multiply(k));
 
-    // кнопка «Обновить ▾»
+    // кнопка «Обновить ▾» или статус пакетного обновления
     let btn = Rect::from_min_size(pos2(main.right() - BTN_W, main.top()), vec2(BTN_W, ROW_H));
+    let updatable = !d.actual;
+    let mut action: Option<RowAct> = None;
+    if running && status.is_none() {
+        p.rect_filled(btn, 0.0, BTN.gamma_multiply(k * 0.7));
+        text(&p, btn.center(), Align2::CENTER_CENTER, "Ожидание", 13.5, MUTED.gamma_multiply(k));
+    } else if let Some(status) = status {
+        p.rect_filled(btn, 0.0, Color32::from_rgb(41, 41, 43).gamma_multiply(k));
+        let (label, col) = match status {
+            RunStatus::Running => ("Обновление…", Color32::from_rgb(228, 228, 232)),
+            RunStatus::Installed => ("Установлен", GREEN),
+            RunStatus::Restart => ("Перезагрузка", ORANGE),
+            RunStatus::Failed => ("Ошибка", RED),
+        };
+        let mark = pos2(btn.left() + 24.0, btn.center().y);
+        match status {
+            RunStatus::Running => {
+                let tt = now as f32;
+                thick_arc(&p, mark, 8.0, tt * 4.5, 4.6, 2.4, col.gamma_multiply(k));
+                thick_arc(&p, mark, 8.0, tt * 4.5 + 2.0, 1.4, 2.4, Color32::from_rgb(130, 180, 255).gamma_multiply(k));
+            }
+            RunStatus::Installed => {
+                p.circle_stroke(mark, 8.0, Stroke::new(1.6_f32, col.gamma_multiply(k)));
+                p.line_segment([mark + vec2(-4.2, 0.0), mark + vec2(-1.0, 3.6)], Stroke::new(2.0_f32, col.gamma_multiply(k)));
+                p.line_segment([mark + vec2(-1.0, 3.6), mark + vec2(4.8, -3.6)], Stroke::new(2.0_f32, col.gamma_multiply(k)));
+            }
+            RunStatus::Restart => {
+                thick_arc(&p, mark, 7.0, -2.4, 4.6, 2.0, col.gamma_multiply(k));
+                p.line_segment([mark + vec2(4.0, -6.5), mark + vec2(7.6, -5.0)], Stroke::new(1.8_f32, col.gamma_multiply(k)));
+                p.line_segment([mark + vec2(7.6, -5.0), mark + vec2(6.0, -1.6)], Stroke::new(1.8_f32, col.gamma_multiply(k)));
+            }
+            RunStatus::Failed => {
+                p.circle_stroke(mark, 8.0, Stroke::new(1.6_f32, col.gamma_multiply(k)));
+                text(&p, mark, Align2::CENTER_CENTER, "!", 13.0, col.gamma_multiply(k));
+            }
+        }
+        text(&p, pos2((btn.left() + 38.0 + btn.right()) / 2.0, btn.center().y), Align2::CENTER_CENTER, label, 13.0, col.gamma_multiply(k));
+    } else {
     let left_r = Rect::from_min_max(btn.min, pos2(btn.left() + BTN_MAIN, btn.bottom()));
     let arr_r = Rect::from_min_max(pos2(btn.left() + BTN_MAIN, btn.top()), btn.max);
-    let updatable = !d.actual;
-    let rl = ui.interact(left_r, eid.with("upd"), if live && updatable { Sense::click() } else { Sense::hover() });
-    let ra = ui.interact(arr_r, eid.with("arr"), if live { Sense::click() } else { Sense::hover() });
-    let hl = ctx.animate_bool_with_time(eid.with("hl"), rl.hovered() && live && updatable, 0.12);
-    let ha = ctx.animate_bool_with_time(eid.with("ha"), ra.hovered() && live, 0.12);
+    let rl = ui.interact(left_r, eid.with("upd"), if row_live && updatable { Sense::click() } else { Sense::hover() });
+    let ra = ui.interact(arr_r, eid.with("arr"), if row_live { Sense::click() } else { Sense::hover() });
+    let hl = ctx.animate_bool_with_time(eid.with("hl"), rl.hovered() && row_live && updatable, 0.12);
+    let ha = ctx.animate_bool_with_time(eid.with("ha"), ra.hovered() && row_live, 0.12);
     p.rect_filled(left_r, 0.0, BTN.lerp_to_gamma(BTN_HOVER, hl).gamma_multiply(k));
     p.rect_filled(arr_r, 0.0, BTN.lerp_to_gamma(BTN_HOVER, ha).gamma_multiply(k));
     p.line_segment([pos2(arr_r.left(), btn.top() + 12.0), pos2(arr_r.left(), btn.bottom() - 12.0)], Stroke::new(1.0_f32, Color32::from_rgb(34, 34, 34).gamma_multiply(k)));
@@ -1387,7 +1775,10 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
     let btn_color = if updatable { Color32::from_rgb(235, 235, 235) } else { Color32::from_rgb(140, 190, 160) };
     text(&p, left_r.center(), Align2::CENTER_CENTER, btn_label, 14.5, btn_color.gamma_multiply(k));
     chevron_down(&p, arr_r.center(), 4.5, Color32::from_rgb(225, 225, 225).gamma_multiply(k));
-    if (rl.hovered() || ra.hovered()) && live { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+    if (rl.hovered() || ra.hovered()) && row_live { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+    if rl.clicked() && !d.actual { action = Some(RowAct::Update); }
+    else if ra.clicked() { action = Some(RowAct::OpenMenu(pos2(arr_r.right(), arr_r.bottom() + 4.0), arr_r)); }
+    }
 
     // версии
     let vx = btn.left() - 20.0;
@@ -1433,15 +1824,21 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
         }
     }
 
-    if rl.clicked() && !d.actual { return Some(RowAct::Update); }
-    if ra.clicked() { return Some(RowAct::OpenMenu(pos2(arr_r.right(), arr_r.bottom() + 4.0), arr_r)); }
-    None
+    action
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         self.poll(now);
+        if let Some(at) = self.rescan_at {
+            if now >= at && !self.busy() {
+                self.rescan_at = None;
+                self.run = None;
+                self.screen = Screen::Home;
+                self.scan();
+            }
+        }
         // плавно подтягиваем индикатор к последнему полученному проценту
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         let delta = self.scan_target - self.scan_progress;
@@ -1497,7 +1894,7 @@ fn icon() -> Arc<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let log_path = logging::init(&data_dir().join("logs"));
-    logging::log("Приложение запущено; источник по умолчанию: оба.");
+    logging::log("Приложение запущено; источник по умолчанию: Driver Booster.");
     if std::env::args().skip(1).any(|argument| argument == "--diagnose") {
         logging::log(format!("Режим диагностики Driver Booster; журнал: {}", log_path.display()));
         let devices = booster::collect_installed_devices();

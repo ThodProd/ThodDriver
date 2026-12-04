@@ -145,6 +145,24 @@ pub struct UpdateResult {
     pub error: Option<String>,
 }
 
+/// Живой прогресс скачивания одного пакета.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DownloadProgress {
+    pub written: u64,
+    pub total: u64,
+    pub speed: f64,
+}
+
+/// События пакетного обновления для интерфейса.
+#[derive(Debug, Clone)]
+pub enum UpdateEvent {
+    Download { index: usize, total: usize, progress: DownloadProgress },
+    Downloaded { index: usize },
+    Installing { index: usize },
+    Installed { index: usize, code: i32, reboot: bool },
+    Failed { index: usize, message: String },
+}
+
 // ---------------------------------------------------------------------------
 // 1. Scan: collect installed devices/drivers
 // ---------------------------------------------------------------------------
@@ -765,6 +783,16 @@ fn field_u64(item: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 // ---------------------------------------------------------------------------
 /// Download the driver file for a given update. Returns the local path.
 pub fn download_driver(update: &DriverUpdate, dest_dir: &Path, timeout_secs: u64) -> Option<PathBuf> {
+    download_driver_with_progress(update, dest_dir, timeout_secs, &mut |_| {})
+}
+
+/// Download with live byte/speed updates for the UI.
+pub fn download_driver_with_progress(
+    update: &DriverUpdate,
+    dest_dir: &Path,
+    timeout_secs: u64,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Option<PathBuf> {
     if update.download_url.is_empty() {
         crate::logging::log("[booster] download skipped: download_url пуст");
         return None;
@@ -787,6 +815,13 @@ pub fn download_driver(update: &DriverUpdate, dest_dir: &Path, timeout_secs: u64
         }
     };
     crate::logging::log(format!("[booster] download HTTP {}; length: {:?}", response.status(), response.header("content-length")));
+    let total = response
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let started = Instant::now();
+    let mut last_report = Instant::now();
+    on_progress(DownloadProgress { written: 0, total, speed: 0.0 });
     let mut file = match File::create(&dest) {
         Ok(file) => file,
         Err(error) => {
@@ -810,6 +845,11 @@ pub fn download_driver(update: &DriverUpdate, dest_dir: &Path, timeout_secs: u64
                 }
                 hasher.update(&buffer[..read]);
                 written += read as u64;
+                if last_report.elapsed() >= Duration::from_millis(150) {
+                    let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    on_progress(DownloadProgress { written, total, speed });
+                    last_report = Instant::now();
+                }
             }
             Err(error) => {
                 crate::logging::log(format!("[booster] download failed: {error}"));
@@ -819,6 +859,8 @@ pub fn download_driver(update: &DriverUpdate, dest_dir: &Path, timeout_secs: u64
         }
     }
     crate::logging::log(format!("[booster] download complete: {} bytes -> {}", written, dest.display()));
+    let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001);
+    on_progress(DownloadProgress { written, total, speed });
 
     let actual_md5 = hex_digest(hasher.finalize());
     let expected_md5 = update.hash_key.trim().to_ascii_uppercase();
@@ -1018,8 +1060,19 @@ pub fn install_updates(updates: &[DriverUpdate], log: &mut dyn FnMut(String)) ->
 
 /// Download every update and install it when `install` is true.
 pub fn run_updates(updates: &[DriverUpdate], install: bool, log: &mut dyn FnMut(String)) -> Vec<UpdateResult> {
+    run_updates_with(updates, install, log, &mut |_| {})
+}
+
+/// Download/install with granular events for the batch UI.
+pub fn run_updates_with(
+    updates: &[DriverUpdate],
+    install: bool,
+    log: &mut dyn FnMut(String),
+    event: &mut dyn FnMut(UpdateEvent),
+) -> Vec<UpdateResult> {
     let mut results = Vec::with_capacity(updates.len());
-    for update in updates {
+    let total = updates.len();
+    for (index, update) in updates.iter().enumerate() {
         let mut record = UpdateResult {
             name: update.name.clone(),
             dev_id: update.dev_id.clone(),
@@ -1027,18 +1080,28 @@ pub fn run_updates(updates: &[DriverUpdate], install: bool, log: &mut dyn FnMut(
             new_version: update.new_version.clone(),
             ..Default::default()
         };
-        log(format!("Скачивание: {}…", if update.name.is_empty() { &update.dev_id } else { &update.name }));
-        match download_driver(update, &download_dir(), 300) {
+        let label = if update.name.is_empty() { update.dev_id.clone() } else { update.name.clone() };
+        log(format!("Скачивание: {label}…"));
+        let path = download_driver_with_progress(update, &download_dir(), 300, &mut |progress| {
+            event(UpdateEvent::Download { index, total, progress });
+        });
+        match path {
             Some(path) => {
                 record.downloaded = Some(path.display().to_string());
+                event(UpdateEvent::Downloaded { index });
                 log(format!("Скачано: {}", path.display()));
                 if install {
-                    record.install_code = Some(install_driver(&path, true, 600));
-                    log(format!("Установка завершена, код {}", record.install_code.unwrap_or(1)));
+                    event(UpdateEvent::Installing { index });
+                    let code = install_driver(&path, true, 600);
+                    record.install_code = Some(code);
+                    let reboot = code == 3010 || code == 1641;
+                    event(UpdateEvent::Installed { index, code, reboot });
+                    log(format!("Установка завершена, код {code}{}", if reboot { " (требуется перезагрузка)" } else { "" }));
                 }
             }
             None => {
                 record.error = Some("не удалось скачать файл драйвера".to_owned());
+                event(UpdateEvent::Failed { index, message: record.error.clone().unwrap_or_default() });
                 log(format!("Не удалось скачать: {}", record.name));
             }
         }
