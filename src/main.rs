@@ -1460,7 +1460,8 @@ impl App {
                     segs.push((format!(" {} {}", if remain_game % 10 == 1 && remain_game % 100 != 11 { "игровой" } else { "игровых" }, plural(remain_game, "компонент", "компонента", "компонентов")), body, false));
                 }
                 if segs.is_empty() { segs.push(("Повторите попытку обновления.".to_owned(), body, false)); }
-                segments(&p, tx, head.top() + 62.0, 15.0, false, &segs);
+                let total: f32 = segs.iter().map(|(s, _, _)| p.layout_no_wrap(s.clone(), FontId::proportional(15.0), Color32::WHITE).size().x).sum();
+                segments(&p, tx + total, head.top() + 62.0, 15.0, false, &segs);
                 let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 25.0), vec2(190.0, 42.0));
                 if flat_button(ui, btn, Id::new("run_retry"), "Обновить сейчас", RED, RED_HOVER, k, live).clicked() {
                     self.run = None;
