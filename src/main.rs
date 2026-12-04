@@ -8,10 +8,11 @@ mod wua;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ───────────────────────── Палитра ─────────────────────────
 const BG: Color32 = Color32::from_rgb(34, 34, 34);
@@ -47,11 +48,11 @@ impl SourceChoice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin { Booster, WindowsUpdate }
+enum Origin { Booster, WindowsUpdate, Installed }
 
 impl Origin {
     fn label(self) -> &'static str {
-        match self { Self::Booster => "Driver Booster", Self::WindowsUpdate => "Windows Update" }
+        match self { Self::Booster => "Driver Booster", Self::WindowsUpdate => "Windows Update", Self::Installed => "Установлен" }
     }
 }
 
@@ -59,7 +60,7 @@ impl Origin {
 enum Category { Device, Game }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Icon { Bluetooth, Network, System, Display, Audio, Usb, Input, Printer, Storage, Vc2008, Vc2010, Vc2012, Vc2013, Vc2015, Vc2017, Vc2019, Silverlight, DotNet, DirectX, Gamepad, Gear, App }
+enum Icon { Bluetooth, Network, System, Display, Audio, Usb, Input, Printer, Storage, Vc2008, Vc2010, Vc2012, Vc2013, Vc2015, Vc2017, Vc2019, Silverlight, DotNet, DirectX, App }
 
 /// Определяет категорию, иконку и название подсистемы по названию/классу устройства.
 fn classify(title: &str, class: &str) -> (Category, Icon, String) {
@@ -107,6 +108,8 @@ struct Item {
     icon: Icon,
     group: String,
     expanded: bool,
+    /// Драйвер уже установлен и не имеет доступного обновления.
+    actual: bool,
 }
 
 impl Item {
@@ -115,7 +118,7 @@ impl Item {
         Self {
             id: candidate.id, title: candidate.title, class: candidate.class, vendor: candidate.vendor, date: candidate.date,
             current_version: String::new(), new_version: String::new(), selected: candidate.selected,
-            origin: Origin::WindowsUpdate, update: None, category, icon, group, expanded: false,
+            origin: Origin::WindowsUpdate, update: None, category, icon, group, expanded: false, actual: false,
         }
     }
 
@@ -125,13 +128,24 @@ impl Item {
         Self {
             id: format!("{}|{}", update.dev_id, update.new_version), title, class: String::new(), vendor: String::new(),
             date: update.release_date.clone(), current_version: update.current_version.clone(), new_version: update.new_version.clone(),
-            selected: true, origin: Origin::Booster, update: Some(update), category, icon, group, expanded: false,
+            selected: true, origin: Origin::Booster, update: Some(update), category, icon, group, expanded: false, actual: false,
+        }
+    }
+
+    fn from_device(device: booster::DeviceEntry) -> Self {
+        let title = if device.name.is_empty() { device.dev_id.clone() } else { device.name.clone() };
+        let (category, icon, group) = classify(&title, "");
+        Self {
+            id: device.dev_id, title, class: String::new(), vendor: String::new(), date: device.driver_date,
+            current_version: device.current_version, new_version: String::new(), selected: false,
+            origin: Origin::Installed, update: None, category, icon, group, expanded: false, actual: true,
         }
     }
 }
 
 enum Message {
-    Scan { drivers: Vec<Item>, installed: usize },
+    Scan { token: u64, drivers: Vec<Item>, installed: usize, time: String },
+    Progress { token: u64, percent: f32, stage: String },
     Log(String),
     Finished { reboot: bool },
     Failed(String),
@@ -143,9 +157,9 @@ enum State { Idle, Scanning, Ready, Installing, Done }
 #[derive(Clone, Copy, PartialEq)]
 enum Screen { Home, List, Work }
 
-struct Menu { target: Option<String>, pos: Pos2, opened: f64 }
+struct Menu { target: Option<String>, pos: Pos2, opened: f64, anchor: Rect }
 
-enum RowAct { Update, OpenMenu(Pos2) }
+enum RowAct { Update, OpenMenu(Pos2, Rect) }
 
 /// Настоящие иконки Windows и приложений, встроенные в исполняемый файл.
 struct IconSet { textures: HashMap<Icon, egui::TextureHandle> }
@@ -170,8 +184,6 @@ const ICON_ASSETS: &[(Icon, &[u8])] = &[
     (Icon::Silverlight, include_bytes!("../assets/icons/silverlight.png")),
     (Icon::DotNet, include_bytes!("../assets/icons/dotnet.png")),
     (Icon::DirectX, include_bytes!("../assets/icons/directx.png")),
-    (Icon::Gamepad, include_bytes!("../assets/icons/gamepad.png")),
-    (Icon::Gear, include_bytes!("../assets/icons/gear.png")),
     (Icon::App, include_bytes!("../assets/app-icon.png")),
 ];
 
@@ -218,8 +230,18 @@ struct App {
     ignored: Vec<String>,
     scanned: bool,
     filter: Option<Category>,
+    search: String,
+    search_open: bool,
+    search_focus: bool,
+    last_scan: Option<String>,
+    scan_progress: f32,
+    scan_target: f32,
+    scan_stage: String,
+    scan_token: u64,
+    scan_cancel: Arc<AtomicBool>,
     list_opened: f64,
     menu: Option<Menu>,
+    menu_leave: Option<f64>,
     settings_open: bool,
     toast: Option<(String, f64)>,
     icons: IconSet,
@@ -232,6 +254,7 @@ fn data_dir() -> PathBuf {
 }
 
 fn ignored_path() -> PathBuf { data_dir().join("ignored.txt") }
+fn last_scan_path() -> PathBuf { data_dir().join("last_scan.txt") }
 
 fn load_ignored() -> Vec<String> {
     std::fs::read_to_string(ignored_path()).map(|s| s.lines().map(str::to_owned).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
@@ -240,6 +263,40 @@ fn load_ignored() -> Vec<String> {
 fn save_ignored(list: &[String]) {
     let _ = std::fs::create_dir_all(data_dir());
     let _ = std::fs::write(ignored_path(), list.join("\n"));
+}
+
+fn load_last_scan() -> Option<String> {
+    std::fs::read_to_string(last_scan_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Локальные дата и время проверки. PowerShell уже используется для сканирования,
+/// поэтому один вызов на завершение проверки не влияет на интерфейс.
+fn local_timestamp() -> String {
+    drivers::powershell("Get-Date -Format 'dd.MM.yyyy HH:mm'").ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(utc_timestamp)
+}
+
+fn utc_timestamp() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{day:02}.{month:02}.{year:04} {:02}:{:02} UTC", of_day / 3600, (of_day % 3600) / 60)
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 // ───────────────────────── Вспомогательная графика ─────────────────────────
@@ -297,6 +354,46 @@ fn chevron_down(p: &Painter, c: Pos2, s: f32, color: Color32) {
     p.line_segment([pos2(c.x, c.y + s * 0.5), pos2(c.x + s, c.y - s * 0.5)], st);
 }
 
+/// Иконка монитора для главного экрана (как в предыдущей версии интерфейса).
+fn draw_monitor(p: &Painter, c: Pos2, s: f32, screen: Color32, k: f32) {
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0 * s), vec2(28.0 * s, 19.0 * s)), 2.5 * s, Color32::from_rgb(52, 70, 98).gamma_multiply(k));
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0 * s), vec2(24.0 * s, 15.0 * s)), 1.5 * s, screen.gamma_multiply(k));
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 8.5 * s), vec2(4.0 * s, 4.0 * s)), 0.0, Color32::from_rgb(120, 130, 145).gamma_multiply(k));
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 11.0 * s), vec2(15.0 * s, 3.0 * s)), 1.5 * s, Color32::from_rgb(150, 158, 170).gamma_multiply(k));
+}
+
+fn draw_gamepad(p: &Painter, c: Pos2, k: f32) {
+    let gray = Color32::from_rgb(150, 152, 158).gamma_multiply(k);
+    let dark = Color32::from_rgb(36, 36, 36).gamma_multiply(k);
+    p.rect_filled(Rect::from_center_size(c, vec2(36.0, 22.0)), 10.0, gray);
+    p.rect_filled(Rect::from_center_size(c + vec2(-9.0, 0.0), vec2(9.0, 3.0)), 1.0, dark);
+    p.rect_filled(Rect::from_center_size(c + vec2(-9.0, 0.0), vec2(3.0, 9.0)), 1.0, dark);
+    p.circle_filled(c + vec2(8.0, 3.5), 2.4, dark);
+    p.circle_filled(c + vec2(12.5, -2.0), 2.4, dark);
+}
+
+fn draw_gear(p: &Painter, c: Pos2, color: Color32) {
+    // классическая шестерёнка: толстое кольцо и восемь скруглённых зубьев.
+    // Толщины подобраны так, чтобы силуэт читался даже на 22 пикселях.
+    let st = Stroke::new(4.6_f32, color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = a.sin_cos();
+        let inner = c + vec2(6.0 * cos, 6.0 * sin);
+        let outer = c + vec2(10.0 * cos, 10.0 * sin);
+        p.line_segment([inner, outer], st);
+        p.circle_filled(inner, 2.3, color);
+        p.circle_filled(outer, 2.3, color);
+    }
+    p.circle_stroke(c, 6.0, Stroke::new(3.6_f32, color));
+}
+
+fn matches_search(item: &Item, query: &str) -> bool {
+    if query.is_empty() { return true; }
+    let haystack = format!("{} {} {} {} {} {}", item.title, item.group, item.class, item.vendor, item.id, item.current_version).to_lowercase();
+    haystack.contains(query)
+}
+
 /// Анимированная «галочка» в тёмном квадрате.
 fn checkbox(ui: &mut Ui, center: Pos2, checked: bool, k: f32, id: Id, live: bool) -> Response {
     let rect = Rect::from_center_size(center, vec2(18.0, 18.0));
@@ -340,18 +437,26 @@ fn open_device_manager() -> std::io::Result<()> {
 // ───────────────────────── Логика приложения ─────────────────────────
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // системная светлая тема не должна перекрашивать поля ввода и флажки
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
         visuals.window_fill = BG;
         visuals.selection.bg_fill = ACCENT;
         visuals.extreme_bg_color = Color32::from_rgb(26, 26, 26);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(44, 44, 46);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 44, 46);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 58, 62);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(58, 58, 62);
         cc.egui_ctx.set_visuals(visuals);
         let (tx, rx) = channel();
         let icons = IconSet::load(&cc.egui_ctx);
         Self {
             state: State::Idle, screen: Screen::Home, tx, rx, candidates: Vec::new(), installed_count: 0, logs: Vec::new(), work_log_start: 0,
             backup: true, restore_point: true, inf_folder: String::new(), reboot: false, source: SourceChoice::Both,
-            ignored: load_ignored(), scanned: false, filter: None, list_opened: 0.0, menu: None, settings_open: false, toast: None, icons,
+            ignored: load_ignored(), scanned: false, filter: None, search: String::new(), search_open: false, search_focus: false, last_scan: load_last_scan(),
+            scan_progress: 0.0, scan_target: 0.0, scan_stage: String::new(), scan_token: 0, scan_cancel: Arc::new(AtomicBool::new(false)), list_opened: 0.0, menu: None, menu_leave: None,
+            settings_open: false, toast: None, icons,
         }
     }
 
@@ -367,52 +472,119 @@ impl App {
 
     fn scan(&mut self) {
         self.state = State::Scanning;
+        self.scan_token = self.scan_token.wrapping_add(1);
+        let token = self.scan_token;
+        // отдельный флаг на каждый запуск: отменённый поток не «оживёт» при новом скане
+        self.scan_cancel = Arc::new(AtomicBool::new(false));
         self.candidates.clear();
+        self.search.clear();
+        self.search_open = false;
+        self.search_focus = false;
+        self.scan_progress = 0.02;
+        self.scan_target = 0.04;
+        self.scan_stage = "Подготовка…".to_owned();
+        self.menu = None;
+        self.menu_leave = None;
         self.note(format!("Поиск обновлений: {}.", self.source.label()));
         let tx = self.tx.clone();
         let source = self.source;
+        let cancel = self.scan_cancel.clone();
         thread::spawn(move || {
-            let mut installed = drivers::installed().map(|list| list.len()).unwrap_or(0);
-            let mut items = Vec::new();
+            let stopped = || cancel.load(Ordering::SeqCst);
+            let progress = |percent: f32, stage: &str| {
+                let _ = tx.send(Message::Progress { token, percent, stage: stage.to_owned() });
+            };
+            progress(6.0, "Чтение списка установленных устройств…");
+            let devices = booster::collect_installed_devices();
+            if stopped() { return; }
+            let installed = if devices.is_empty() {
+                drivers::installed().map(|list| list.len()).unwrap_or(0)
+            } else {
+                devices.len()
+            };
+            let _ = tx.send(Message::Log(format!("Устройств в системе: {installed}.")));
+            progress(22.0, "Список устройств получен");
+
             let mut errors = Vec::new();
             let mut sources_run = 0;
+            let mut wua_items: Vec<Item> = Vec::new();
             if source.includes_windows_update() {
                 sources_run += 1;
+                progress(30.0, "Windows Update: поиск обновлений…");
                 match wua::scan() {
                     Ok(drivers) => {
                         let _ = tx.send(Message::Log(format!("Windows Update: найдено обновлений {}.", drivers.len())));
-                        items.extend(drivers.into_iter().map(Item::from_wua));
+                        wua_items = drivers.into_iter().map(Item::from_wua).collect();
                     }
                     Err(error) => errors.push(format!("Windows Update: {error}")),
                 }
             }
+            if stopped() { return; }
+
+            progress(52.0, "Driver Booster: запрос обновлений…");
+            let mut updates: Vec<booster::DriverUpdate> = Vec::new();
             if source.includes_booster() {
                 sources_run += 1;
-                let devices = booster::collect_installed_devices();
-                installed = installed.max(devices.len());
                 if devices.is_empty() {
                     errors.push("Driver Booster: не удалось получить список устройств".to_owned());
                 } else {
                     match booster::query_updates_checked(&devices, 30) {
-                        Ok(updates) => {
-                            let _ = tx.send(Message::Log(format!("Driver Booster: устройств {}, найдено обновлений {}.", devices.len(), updates.len())));
-                            items.extend(updates.into_iter().map(Item::from_booster));
+                        Ok(found) => {
+                            let _ = tx.send(Message::Log(format!("Driver Booster: устройств {}, найдено обновлений {}.", devices.len(), found.len())));
+                            updates = found;
                         }
                         Err(error) => errors.push(format!("Driver Booster: {error}")),
                     }
                 }
             }
-            if items.is_empty() && errors.len() == sources_run && sources_run > 0 {
+            if stopped() { return; }
+
+            progress(82.0, "Сопоставление установленных драйверов…");
+            let mut actual_items: Vec<Item> = devices.iter().filter(|device| {
+                let booster_covers = updates.iter().any(|update| {
+                    update.dev_id.eq_ignore_ascii_case(&device.dev_id)
+                        || device.hardware_ids.iter().any(|hardware| update.dev_id.eq_ignore_ascii_case(hardware))
+                });
+                let wua_covers = wua_items.iter().any(|item| item.title.eq_ignore_ascii_case(&device.name));
+                !booster_covers && !wua_covers
+            }).map(|device| Item::from_device(device.clone())).collect();
+            actual_items.sort_by(|left, right| {
+                left.group.cmp(&right.group).then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+            });
+            if stopped() { return; }
+
+            let had_updates = !updates.is_empty() || !wua_items.is_empty();
+            let mut items: Vec<Item> = wua_items;
+            items.extend(updates.into_iter().map(Item::from_booster));
+            items.extend(actual_items);
+            progress(94.0, "Формирование списка…");
+            let time = local_timestamp();
+            if errors.len() == sources_run && sources_run > 0 && !had_updates {
                 let _ = tx.send(Message::Failed(errors.join("; ")));
             } else {
                 for error in errors { let _ = tx.send(Message::Log(format!("Ошибка: {error}"))); }
-                let _ = tx.send(Message::Scan { drivers: items, installed });
+                let _ = tx.send(Message::Scan { token, drivers: items, installed, time });
             }
         });
     }
 
+    /// Повторное нажатие на СКАН во время поиска просто отменяет проверку.
+    fn cancel_scan(&mut self, now: f64) {
+        if self.state != State::Scanning { return; }
+        self.scan_cancel.store(true, Ordering::SeqCst);
+        self.scan_token = self.scan_token.wrapping_add(1);
+        self.state = State::Idle;
+        self.scanned = false;
+        self.candidates.clear();
+        self.scan_progress = 0.0;
+        self.scan_target = 0.0;
+        self.scan_stage = "Проверка отменена".to_owned();
+        self.note("Проверка отменена пользователем.".to_owned());
+        self.show_toast(now, "Проверка отменена");
+    }
+
     fn install_selected(&mut self) {
-        let selected: Vec<Item> = self.candidates.iter().filter(|d| d.selected).cloned().collect();
+        let selected: Vec<Item> = self.candidates.iter().filter(|d| d.selected && !d.actual).cloned().collect();
         self.install_list(selected);
     }
 
@@ -495,14 +667,31 @@ impl App {
     fn poll(&mut self, now: f64) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::Scan { mut drivers, installed } => {
+                Message::Progress { token, percent, stage } => {
+                    if token != self.scan_token { continue; }
+                    self.scan_target = (percent / 100.0).clamp(0.0, 1.0);
+                    self.scan_stage = stage;
+                }
+                Message::Scan { token, mut drivers, installed, time } => {
+                    if token != self.scan_token { continue; }
                     drivers.retain(|d| !self.ignored.contains(&d.id));
                     self.installed_count = installed;
-                    self.note(format!("Найдено обновлений: {}", drivers.len()));
+                    let outdated = drivers.iter().filter(|d| !d.actual).count();
+                    let actual = drivers.iter().filter(|d| d.actual).count();
+                    self.note(format!("Найдено обновлений: {outdated}; актуальных драйверов: {actual}."));
+                    self.note(format!("Последняя проверка: {time}"));
+                    self.last_scan = Some(time.clone());
+                    if let Some(parent) = last_scan_path().parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(last_scan_path(), &time);
                     self.candidates = drivers;
                     self.scanned = true;
                     self.state = State::Ready;
-                    if !self.candidates.is_empty() { self.open_list(now, None); }
+                    self.scan_progress = 1.0;
+                    self.scan_target = 1.0;
+                    self.scan_stage = "Готово".to_owned();
+                    self.open_list(now, None);
                 }
                 Message::Log(message) => self.note(message),
                 Message::Finished { reboot } => { self.reboot = reboot; self.state = State::Done; self.note("Операция завершена.".to_owned()); }
@@ -569,8 +758,8 @@ impl App {
         let gr = ui.interact(gear, Id::new("gear"), Sense::click());
         let gh = ctx.animate_bool_with_time(Id::new("gear_h"), gr.hovered(), 0.15);
         p.rect_filled(gear, 0.0, Color32::from_rgb(58, 58, 58).gamma_multiply(gh));
-        draw_icon(&p, self.icons.id(Icon::Gear), gear.center(), 22.0, 0.82 + 0.18 * gh);
-        if gr.clicked() { self.settings_open = !self.settings_open; self.menu = None; }
+        draw_gear(&p, gear.center(), Color32::from_rgb(190, 190, 195).lerp_to_gamma(Color32::WHITE, gh));
+        if gr.clicked() { self.settings_open = !self.settings_open; self.menu = None; self.menu_leave = None; }
 
         // логотип, название и стрелка «назад»
         let mut left = tb.left() + 12.0;
@@ -613,21 +802,24 @@ impl App {
         let cx = rect.center().x;
         let scanning = self.state == State::Scanning;
 
-        let (st_text, st_col) = if scanning { ("Идёт поиск…", Color32::from_rgb(110, 170, 255)) }
+        let outdated = self.candidates.iter().filter(|d| !d.actual).count();
+        let actual = self.candidates.iter().filter(|d| d.actual).count();
+        let (st_text, st_col) = if scanning { ("Идёт поиск…", Color32::from_rgb(255, 150, 80)) }
             else if !self.scanned { ("Не проверено", MUTED) }
-            else if self.candidates.is_empty() { ("Актуальны", GREEN) }
+            else if outdated == 0 { ("Актуальны", GREEN) }
             else { ("Устарели", ORANGE) };
         segments(&p, cx, rect.top() + 50.0, 21.0, true, &[
             ("Состояние драйверов: ".to_owned(), TEXT.gamma_multiply(k), false),
             (st_text.to_owned(), st_col.gamma_multiply(k), false),
         ]);
-        let last = if self.scanned { "Сегодня" } else { "Никогда" };
+        let last = self.last_scan.as_deref().unwrap_or("Никогда");
         text(&p, pos2(cx, rect.top() + 78.0), Align2::CENTER_CENTER, &format!("Последняя проверка: {last}"), 13.0, MUTED.gamma_multiply(k));
 
         // кнопка СКАН
         let c = pos2(cx, rect.center().y + 14.0);
         let id = Id::new("scan_btn");
-        let can_click = live && !self.busy();
+        // во время поиска кнопка остаётся кликабельной: повторное нажатие отменяет проверку
+        let can_click = live && self.state != State::Installing;
         let resp = ui.interact(Rect::from_center_size(c, vec2(190.0, 190.0)), id, if can_click { Sense::click() } else { Sense::hover() });
         let over = resp.hovered() && can_click;
         let hover = ctx.animate_bool_with_time(id.with("h"), over, 0.2);
@@ -636,7 +828,8 @@ impl App {
         if over { ctx.set_cursor_icon(CursorIcon::PointingHand); }
         let t = now as f32;
         let pulse = if scanning { 0.8 } else { 0.5 + 0.5 * (t * 2.2).sin() };
-        let glow = if scanning { ACCENT } else { RED };
+        let glow = if scanning { ORANGE } else { RED };
+        let progress = self.scan_progress.clamp(0.0, 1.0);
 
         p.circle_filled(c, 106.0 * s, Color32::from_rgb(41, 41, 41).gamma_multiply(k));
         for i in 0..16 {
@@ -647,32 +840,41 @@ impl App {
         if scanning {
             for j in 0..3 {
                 let ph = (t * 0.55 + j as f32 / 3.0).fract();
-                p.circle_stroke(c, (74.0 + ph * 70.0) * s, Stroke::new(2.0_f32, ACCENT.gamma_multiply((1.0 - ph) * 0.45 * k)));
+                p.circle_stroke(c, (74.0 + ph * 70.0) * s, Stroke::new(2.0_f32, ORANGE.gamma_multiply((1.0 - ph) * 0.45 * k)));
             }
-            p.circle_stroke(c, 72.0 * s, Stroke::new(5.0_f32, Color32::from_rgb(58, 62, 72).gamma_multiply(k)));
-            thick_arc(&p, c, 72.0 * s, t * 3.2, 1.7, 5.0, ACCENT.gamma_multiply(k));
-            thick_arc(&p, c, 72.0 * s, t * 3.2 + std::f32::consts::PI, 0.8, 5.0, Color32::from_rgb(130, 180, 255).gamma_multiply(k));
+            p.circle_stroke(c, 72.0 * s, Stroke::new(7.0_f32, Color32::from_rgb(58, 62, 72).gamma_multiply(k)));
+            if progress > 0.001 {
+                thick_arc(&p, c, 72.0 * s, -std::f32::consts::FRAC_PI_2, std::f32::consts::TAU * progress, 7.0, RED.gamma_multiply(k));
+                thick_arc(&p, c, 72.0 * s, -std::f32::consts::FRAC_PI_2, std::f32::consts::TAU * progress, 2.0, Color32::from_rgb(255, 175, 130).gamma_multiply(k));
+            }
         } else {
             p.circle_stroke(c, 72.0 * s, Stroke::new(5.0_f32, RED.lerp_to_gamma(RED_HOVER, hover).gamma_multiply(k)));
         }
         p.circle_filled(c, 69.0 * s, Color32::from_rgb(27, 27, 27).gamma_multiply(k));
         if scanning {
-            text(&p, c + vec2(0.0, -4.0), Align2::CENTER_CENTER, "ПОИСК", 27.0, TEXT.gamma_multiply(k));
-            let dots = ".".repeat(((t * 2.5) as usize) % 4);
-            text(&p, c + vec2(0.0, 24.0), Align2::CENTER_CENTER, &dots, 22.0, MUTED.gamma_multiply(k));
+            let percent = (progress * 100.0).round() as i32;
+            text(&p, c + vec2(0.0, -6.0), Align2::CENTER_CENTER, &format!("{percent}%"), 31.0, TEXT.gamma_multiply(k));
+            if over {
+                text(&p, c + vec2(0.0, 25.0), Align2::CENTER_CENTER, "ОТМЕНА", 11.5, ORANGE.gamma_multiply(k));
+            } else {
+                text(&p, c + vec2(0.0, 25.0), Align2::CENTER_CENTER, "ПОИСК", 11.5, Color32::from_rgb(180, 182, 188).gamma_multiply(k));
+            }
         } else {
             text(&p, c, Align2::CENTER_CENTER, "СКАН", 34.0 * (1.0 + 0.05 * hover), TEXT.gamma_multiply(k));
         }
-        if resp.clicked() { self.scan(); }
+        if resp.clicked() {
+            if scanning { self.cancel_scan(now); }
+            else if !self.busy() { self.scan(); }
+        }
 
         // боковые кружки
         let off = (rect.width() * 0.22).clamp(190.0, 300.0);
-        let dev = self.candidates.iter().filter(|d| d.category == Category::Device).count();
-        let game = self.candidates.iter().filter(|d| d.category == Category::Game).count();
+        let dev = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Device).count();
+        let game = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Game).count();
         for (i, (cat, label, count)) in [(Category::Device, "Драйверы устройств", dev), (Category::Game, "Игровые компоненты", game)].into_iter().enumerate() {
             let center = pos2(if i == 0 { cx - off } else { cx + off }, c.y);
             let sid = Id::new(("side", i));
-            let clickable = live && self.state == State::Ready && count > 0;
+            let clickable = live && self.state == State::Ready && self.scanned && (count > 0 || actual > 0);
             let r = ui.interact(Rect::from_center_size(center + vec2(0.0, 12.0), vec2(150.0, 130.0)), sid, if clickable { Sense::click() } else { Sense::hover() });
             let h = ctx.animate_bool_with_time(sid.with("h"), r.hovered() && clickable, 0.18);
             if r.hovered() && clickable { ctx.set_cursor_icon(CursorIcon::PointingHand); }
@@ -680,8 +882,11 @@ impl App {
             p.circle_filled(center, 50.0 * sc, Color32::from_rgb(44, 44, 44).gamma_multiply(k));
             p.circle_filled(center, 41.0 * sc, Color32::from_rgb(58, 58, 58).lerp_to_gamma(Color32::from_rgb(84, 84, 90), h).gamma_multiply(k));
             p.circle_filled(center, 37.0 * sc, Color32::from_rgb(33, 33, 33).gamma_multiply(k));
-            let side_icon = if cat == Category::Device { Icon::Display } else { Icon::Gamepad };
-            draw_icon(&p, self.icons.id(side_icon), center + vec2(0.0, 1.0), 36.0 * sc, k);
+            if cat == Category::Device {
+                draw_monitor(&p, center + vec2(0.0, 1.0), 1.15 * sc, Color32::from_rgb(150, 152, 158), k);
+            } else {
+                draw_gamepad(&p, center, k);
+            }
             let pop = ease_out_back(ctx.animate_bool_with_time(sid.with("b"), count > 0 && self.scanned, 0.45));
             if pop > 0.01 {
                 let bc = center + vec2(28.0, -30.0);
@@ -692,10 +897,12 @@ impl App {
             if r.clicked() { self.open_list(now, Some(cat)); }
         }
 
-        let hint = if scanning { "Выполняется поиск обновлений драйверов…".to_owned() }
-            else if !self.scanned { "Нажмите кнопку СКАН, чтобы проверить состояние драйверов.".to_owned() }
-            else if self.candidates.is_empty() { "Все драйверы в актуальном состоянии.".to_owned() }
-            else { format!("Найдено обновлений: {}. Нажмите на значок, чтобы открыть список.", self.candidates.len()) };
+        let hint = if scanning {
+            let stage = if self.scan_stage.is_empty() { "Выполняется поиск обновлений драйверов…".to_owned() } else { self.scan_stage.clone() };
+            format!("{stage}  ·  нажмите СКАН, чтобы отменить")
+        } else if !self.scanned { "Нажмите кнопку СКАН, чтобы проверить состояние драйверов.".to_owned() }
+        else if outdated == 0 { format!("Все драйверы актуальны. В списке: {actual} установленных драйверов.") }
+        else { format!("Найдено обновлений: {outdated} из {} драйверов. Нажмите на значок, чтобы открыть список.", outdated + actual) };
         text(&p, pos2(cx, rect.bottom() - 70.0), Align2::CENTER_CENTER, &hint, 14.0, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
     }
 
@@ -703,13 +910,15 @@ impl App {
     fn draw_list(&mut self, ui: &mut Ui, k: f32, live: bool, now: f64) {
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
-        let (head, _) = ui.allocate_exact_size(vec2(w, 100.0), Sense::hover());
+        let (head, _) = ui.allocate_exact_size(vec2(w, 88.0), Sense::hover());
         let p = ui.painter().clone();
 
-        let dev = self.candidates.iter().filter(|d| d.category == Category::Device).count();
-        let game = self.candidates.iter().filter(|d| d.category == Category::Game).count();
-        let ic = pos2(head.left() + 52.0, head.top() + 36.0);
-        let empty = self.candidates.is_empty();
+        let dev = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Device).count();
+        let game = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Game).count();
+        let outdated_total = dev + game;
+        let actual_total = self.candidates.iter().filter(|d| d.actual).count();
+        let ic = pos2(head.left() + 52.0, head.top() + 44.0);
+        let empty = outdated_total == 0;
         p.circle_filled(ic, 26.0, (if empty { Color32::from_rgb(28, 62, 42) } else { Color32::from_rgb(64, 52, 22) }).gamma_multiply(k));
         p.circle_filled(ic, 17.0, (if empty { GREEN } else { YELLOW }).gamma_multiply(k));
         if empty {
@@ -736,19 +945,18 @@ impl App {
             }
             ("Внимание!", s)
         };
-        text(&p, pos2(tx, head.top() + 24.0), Align2::LEFT_CENTER, title, 23.0, TEXT.gamma_multiply(k));
-        // подзаголовок выравниваем по левому краю: считаем ширину и сдвигаем
+        text(&p, pos2(tx, head.top() + 38.0), Align2::LEFT_CENTER, title, 23.0, TEXT.gamma_multiply(k));
         let total: f32 = segs.iter().map(|(s, _, _)| p.layout_no_wrap(s.clone(), FontId::proportional(16.0), Color32::WHITE).size().x).sum();
-        segments(&p, tx + total, head.top() + 52.0, 16.0, false, &std::mem::take(&mut segs));
+        segments(&p, tx + total, head.top() + 64.0, 16.0, false, &std::mem::take(&mut segs));
 
         // «Обновить сейчас» с выпадающим меню
-        let selected = self.candidates.iter().filter(|d| d.selected).count();
-        let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 14.0), vec2(190.0, 42.0));
-        let main_r = Rect::from_min_max(btn.min, pos2(btn.right() - 42.0, btn.bottom()));
-        let arr_r = Rect::from_min_max(pos2(btn.right() - 42.0, btn.top()), btn.max);
+        let selected = self.candidates.iter().filter(|d| !d.actual && d.selected).count();
+        let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 200.0, head.top() + 17.0), vec2(200.0, 42.0));
+        let main_r = Rect::from_min_max(btn.min, pos2(btn.right() - 40.0, btn.bottom()));
+        let arr_r = Rect::from_min_max(pos2(btn.right() - 40.0, btn.top()), btn.max);
         let enabled = live && selected > 0 && !empty;
         let rm = ui.interact(main_r, Id::new("upd_all"), if enabled { Sense::click() } else { Sense::hover() });
-        let ra = ui.interact(arr_r, Id::new("upd_arrow"), if live && !empty { Sense::click() } else { Sense::hover() });
+        let ra = ui.interact(arr_r, Id::new("upd_arrow"), if live { Sense::click() } else { Sense::hover() });
         let hm = ctx.animate_bool_with_time(Id::new("upd_all_h"), rm.hovered() && enabled, 0.12);
         let ha = ctx.animate_bool_with_time(Id::new("upd_arrow_h"), ra.hovered() && live, 0.12);
         let base = if selected > 0 { RED } else { Color32::from_rgb(70, 70, 70) };
@@ -756,24 +964,102 @@ impl App {
         p.rect_filled(main_r, 2.0, base.lerp_to_gamma(hov, hm).gamma_multiply(k));
         p.rect_filled(arr_r, 2.0, base.lerp_to_gamma(hov, ha).gamma_multiply(k));
         p.line_segment([pos2(arr_r.left(), btn.top() + 7.0), pos2(arr_r.left(), btn.bottom() - 7.0)], Stroke::new(1.0_f32, Color32::from_black_alpha(70).gamma_multiply(k)));
-        text(&p, main_r.center(), Align2::CENTER_CENTER, "Обновить сейчас", 15.5, Color32::WHITE.gamma_multiply(k));
+        // подпись центрируем по кликабельной части слева от стрелки,
+        // иначе она упирается в разделитель и кажется сдвинутой вправо
+        text(&p, pos2(main_r.center().x, main_r.center().y), Align2::CENTER_CENTER, "Обновить сейчас", 15.5, Color32::WHITE.gamma_multiply(k));
         chevron_down(&p, arr_r.center(), 5.0, Color32::WHITE.gamma_multiply(k));
         if (rm.hovered() && enabled) || (ra.hovered() && live) { ctx.set_cursor_icon(CursorIcon::PointingHand); }
         if rm.clicked() { self.install_selected(); }
-        if ra.clicked() { self.menu = Some(Menu { target: None, pos: pos2(arr_r.right(), arr_r.bottom() + 4.0), opened: now }); }
+        if ra.clicked() {
+            if self.menu.as_ref().map_or(false, |menu| menu.target.is_none()) {
+                self.menu = None;
+                self.menu_leave = None;
+            } else {
+                self.menu = Some(Menu { target: None, pos: pos2(arr_r.right(), arr_r.bottom() + 4.0), opened: now, anchor: arr_r });
+                self.menu_leave = None;
+            }
+        }
+
+        // поиск: лупа слева от красной кнопки, строка выезжает влево
+        if self.search_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.search_open = false;
+            self.search.clear();
+        }
+        let mag_rect = Rect::from_center_size(pos2(btn.left() - 8.0 - 17.0, btn.center().y), vec2(34.0, 34.0));
+        let mr = ui.interact(mag_rect, Id::new("search_toggle"), Sense::click());
+        let mh = ctx.animate_bool_with_time(Id::new("search_toggle_h"), mr.hovered(), 0.12);
+        let mo = ctx.animate_bool_with_time(Id::new("search_toggle_o"), self.search_open, 0.18);
+        p.rect_filled(mag_rect, 6.0, Color32::from_rgb(44, 44, 46).lerp_to_gamma(Color32::from_rgb(62, 62, 66), mh.max(mo * 0.7)).gamma_multiply(k));
+        let mag_col = MUTED.lerp_to_gamma(TEXT, mh.max(mo)).gamma_multiply(k);
+        let mag = mag_rect.center() + vec2(-0.5, -0.5);
+        p.circle_stroke(mag, 5.8, Stroke::new(1.7_f32, mag_col));
+        p.line_segment([mag + vec2(4.4, 4.4), mag + vec2(9.2, 9.2)], Stroke::new(1.7_f32, mag_col));
+        if mr.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+        if mr.clicked() {
+            self.search_open = !self.search_open;
+            self.search_focus = self.search_open;
+            if !self.search_open { self.search.clear(); }
+        }
+
+        let slide = ctx.animate_bool_with_time(Id::new("search_slide"), self.search_open, 0.22);
+        if slide > 0.01 {
+            // ширина ограничена свободным местом между заголовком и лупой
+            let avail = (mag_rect.left() - 8.0 - (tx + 300.0)).max(120.0);
+            let full_w = 320.0f32.min(avail);
+            let width = (full_w * slide).max(1.0);
+            let search_rect = Rect::from_min_size(pos2(mag_rect.left() - 8.0 - width, mag_rect.center().y - 17.0), vec2(width, 34.0));
+            p.rect_filled(search_rect, 6.0, Color32::from_rgb(36, 36, 38).gamma_multiply(k));
+            p.rect_stroke(search_rect, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(66, 66, 70).gamma_multiply(k)));
+            if slide > 0.55 {
+                let clear_w = if self.search.is_empty() { 0.0 } else { 28.0 };
+                let edit_rect = Rect::from_min_size(pos2(search_rect.left() + 12.0, search_rect.top() + 7.0), vec2((search_rect.width() - 20.0 - clear_w).max(20.0), 20.0));
+                let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut self.search)
+                    .id(Id::new("search_edit"))
+                    .frame(false)
+                    .hint_text("Поиск драйверов")
+                    .desired_width(edit_rect.width())
+                    .text_color(TEXT)
+                    .font(FontId::proportional(13.0)));
+                if self.search_focus {
+                    resp.request_focus();
+                    self.search_focus = false;
+                }
+                if !self.search.is_empty() {
+                    let clear = Rect::from_center_size(pos2(search_rect.right() - 16.0, search_rect.center().y), vec2(22.0, 22.0));
+                    let cr = ui.interact(clear, Id::new("search_clear"), Sense::click());
+                    let ch = ctx.animate_bool_with_time(Id::new("search_clear_h"), cr.hovered(), 0.12);
+                    let col = MUTED.lerp_to_gamma(TEXT, ch).gamma_multiply(k);
+                    p.line_segment([clear.center() + vec2(-4.0, -4.0), clear.center() + vec2(4.0, 4.0)], Stroke::new(1.6_f32, col));
+                    p.line_segment([clear.center() + vec2(4.0, -4.0), clear.center() + vec2(-4.0, 4.0)], Stroke::new(1.6_f32, col));
+                    if cr.clicked() { self.search.clear(); }
+                }
+            }
+        }
+        // TextEdit внутри `put` сдвигает курсор родителя; возвращаем его к концу шапки,
+        // чтобы появление поиска не дёргало список.
+        ui.advance_cursor_after_rect(head);
 
         // шапка выбора
-        let visible: Vec<usize> = (0..self.candidates.len()).filter(|&i| self.filter.map_or(true, |f| self.candidates[i].category == f)).collect();
+        let query = self.search.trim().to_lowercase();
+        let visible: Vec<usize> = (0..self.candidates.len()).filter(|&i| {
+            let item = &self.candidates[i];
+            !item.actual && self.filter.map_or(true, |f| item.category == f) && matches_search(item, &query)
+        }).collect();
         let vis_sel = visible.iter().filter(|&&i| self.candidates[i].selected).count();
         let (sel_row, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
         let all_checked = !visible.is_empty() && vis_sel == visible.len();
         let cb = checkbox(ui, pos2(sel_row.left() + 33.0, sel_row.center().y), all_checked, k, Id::new("sel_all"), live);
         if cb.clicked() { for &i in &visible { self.candidates[i].selected = !all_checked; } }
-        let label = format!("Устарели (всего: {}, выбрано: {})", visible.len(), vis_sel);
+        let label = if query.is_empty() {
+            format!("Устарели (всего: {}, выбрано: {})", visible.len(), vis_sel)
+        } else {
+            format!("Устарели: найдено {} из {}", visible.len(), outdated_total)
+        };
         text(&p, pos2(sel_row.left() + 54.0, sel_row.center().y), Align2::LEFT_CENTER, &label, 13.5, Color32::from_rgb(180, 182, 188).gamma_multiply(k));
 
-        // список
-        let avail = ui.available_height() - 34.0;
+        // список: сначала обновления, ниже все актуальные драйверы
+        // небольшой отступ снизу, чтобы последняя строка не прилипала к краю окна
+        let avail = ui.available_height() - 16.0;
         let opened = self.list_opened;
         let mut act: Option<(usize, RowAct)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(avail.max(80.0)).show(ui, |ui| {
@@ -783,17 +1069,57 @@ impl App {
                 if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, order, now, opened, live, k) { act = Some((i, a)); }
                 ui.add_space(10.0);
             }
-            ui.add_space(6.0);
+            if visible.is_empty() && !query.is_empty() {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 42.0), Sense::hover());
+                text(ui.painter(), r.center(), Align2::CENTER_CENTER, "Среди устаревших драйверов ничего не найдено", 13.5, MUTED);
+            }
+
+            let actual_visible: Vec<usize> = (0..self.candidates.len()).filter(|&i| {
+                let item = &self.candidates[i];
+                item.actual && self.filter.map_or(true, |f| item.category == f) && matches_search(item, &query)
+            }).collect();
+            if actual_total > 0 && self.filter != Some(Category::Game) {
+                ui.add_space(10.0);
+                let (header, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+                let label = if query.is_empty() {
+                    format!("Актуальные ({actual_total} из {})", self.installed_count.max(actual_total))
+                } else {
+                    format!("Актуальные: найдено {} из {actual_total}", actual_visible.len())
+                };
+                text(ui.painter(), pos2(header.left() + 34.0, header.center().y), Align2::LEFT_CENTER, &label, 13.5, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
+                ui.add_space(4.0);
+                for (order, &i) in actual_visible.iter().enumerate() {
+                    let texture = self.icons.id(self.candidates[i].icon);
+                    if let Some(a) = draw_row(ui, &mut self.candidates[i], texture, visible.len() + order, now, opened, live, k) { act = Some((i, a)); }
+                    ui.add_space(10.0);
+                }
+                if actual_visible.is_empty() && !query.is_empty() {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 42.0), Sense::hover());
+                    text(ui.painter(), r.center(), Align2::CENTER_CENTER, "Среди актуальных драйверов ничего не найдено", 13.5, MUTED);
+                }
+            }
+            // запас под последней строкой при прокрутке до конца
+            ui.add_space(20.0);
         });
         match act {
-            Some((i, RowAct::Update)) => { let item = self.candidates[i].clone(); self.install_list(vec![item]); }
-            Some((i, RowAct::OpenMenu(pos))) => { self.menu = Some(Menu { target: Some(self.candidates[i].id.clone()), pos, opened: now }); }
+            Some((i, RowAct::Update)) => {
+                if !self.candidates[i].actual {
+                    let item = self.candidates[i].clone();
+                    self.install_list(vec![item]);
+                }
+            }
+            Some((i, RowAct::OpenMenu(pos, anchor))) => {
+                let id = self.candidates[i].id.clone();
+                if self.menu.as_ref().map_or(false, |menu| menu.target.as_deref() == Some(id.as_str())) {
+                    self.menu = None;
+                    self.menu_leave = None;
+                } else {
+                    self.menu = Some(Menu { target: Some(id), pos, opened: now, anchor });
+                    self.menu_leave = None;
+                }
+            }
             None => {}
         }
-
-        let (bottom, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-        let uptodate = self.installed_count.saturating_sub(self.candidates.len());
-        text(&p, pos2(bottom.left() + 32.0, bottom.center().y), Align2::LEFT_CENTER, &format!("Актуальные ({uptodate})"), 13.5, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
     }
 
     // ───────── Экран установки ─────────
@@ -841,7 +1167,7 @@ impl App {
     fn draw_menu(&mut self, ctx: &egui::Context, now: f64) {
         let Some(menu) = &self.menu else { return };
         let target = menu.target.clone();
-        let (pos, opened) = (menu.pos, menu.opened);
+        let (pos, opened, anchor) = (menu.pos, menu.opened, menu.anchor);
         let expanded = target.as_ref().and_then(|id| self.candidates.iter().find(|d| &d.id == id)).map(|d| d.expanded).unwrap_or(false);
         let labels: Vec<&str> = if target.is_some() {
             vec![if expanded { "Скрыть подробности" } else { "Подробности" }, "Откатить", "Удалить", "Игнорировать", "Резервная копия"]
@@ -873,10 +1199,23 @@ impl App {
             }
         });
         let menu_rect = area.response.rect;
-        let clicked_outside = now - opened > 0.12 && ctx.input(|i| i.pointer.any_click()) && !ctx.input(|i| i.pointer.interact_pos()).map_or(false, |pp| menu_rect.contains(pp));
-        if clicked_outside { self.menu = None; return; }
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let inside = pointer.map_or(false, |pp| menu_rect.contains(pp) || anchor.contains(pp));
+        let clicked_outside = now - opened > 0.12
+            && ctx.input(|i| i.pointer.any_click())
+            && !pointer.map_or(false, |pp| menu_rect.contains(pp));
+        if clicked_outside { self.menu = None; self.menu_leave = None; return; }
+        // если курсор ушёл и с кнопки, и с меню — закрываем через короткую паузу
+        if inside {
+            self.menu_leave = None;
+        } else if let Some(left_at) = self.menu_leave {
+            if now - left_at > 0.35 { self.menu = None; self.menu_leave = None; return; }
+        } else if now - opened > 0.4 {
+            self.menu_leave = Some(now);
+        }
         let Some(n) = chosen else { return };
         self.menu = None;
+        self.menu_leave = None;
         match target {
             Some(id) => match n {
                 0 => { if let Some(d) = self.candidates.iter_mut().find(|d| d.id == id) { d.expanded = !d.expanded; } }
@@ -920,7 +1259,8 @@ impl App {
         let (dw, dh) = (540.0f32.min(screen.width() - 24.0), 400.0f32);
         let origin = pos2(screen.center().x - dw / 2.0, screen.center().y - dh / 2.0 + (1.0 - a) * 16.0);
         egui::Area::new(Id::new("settings_dialog")).order(egui::Order::Tooltip).fixed_pos(origin).show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(dw, dh), Sense::click());
+            // фон диалога не должен перехватывать клики у кнопок внутри него
+            let (r, _) = ui.allocate_exact_size(vec2(dw, dh), Sense::hover());
             let p = ui.painter().clone();
             p.rect_filled(r.expand(1.0), 10.0, Color32::from_rgb(80, 80, 84).gamma_multiply(k));
             p.rect_filled(r, 9.0, Color32::from_rgb(40, 40, 42).gamma_multiply(k));
@@ -1002,10 +1342,18 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
     let hv = ctx.animate_bool_with_time(eid.with("hv"), body.hovered() && live, 0.14);
     p.rect_filled(rect, 0.0, ROW.lerp_to_gamma(ROW_HOVER, hv).gamma_multiply(k));
 
-    // выбор
-    let cb = checkbox(ui, pos2(main.left() + 24.0, main.center().y), d.selected, k, eid.with("cb"), live);
-    if cb.clicked() { d.selected = !d.selected; }
-    else if body.clicked() { d.selected = !d.selected; }
+    // выбор: актуальные драйверы не устанавливаются, поэтому вместо флажка — галочка
+    if d.actual {
+        let c = pos2(main.left() + 24.0, main.center().y);
+        let col = Color32::from_rgb(92, 190, 130).gamma_multiply(k);
+        p.circle_stroke(c, 8.0, Stroke::new(1.4_f32, col));
+        p.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.2)], Stroke::new(1.8_f32, col));
+        p.line_segment([c + vec2(-1.0, 3.2), c + vec2(4.6, -3.4)], Stroke::new(1.8_f32, col));
+    } else {
+        let cb = checkbox(ui, pos2(main.left() + 24.0, main.center().y), d.selected, k, eid.with("cb"), live);
+        if cb.clicked() { d.selected = !d.selected; }
+        else if body.clicked() { d.selected = !d.selected; }
+    }
 
     draw_icon(&p, texture, pos2(main.left() + 76.0, main.center().y), 32.0, k);
 
@@ -1028,14 +1376,17 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
     let btn = Rect::from_min_size(pos2(main.right() - BTN_W, main.top()), vec2(BTN_W, ROW_H));
     let left_r = Rect::from_min_max(btn.min, pos2(btn.left() + BTN_MAIN, btn.bottom()));
     let arr_r = Rect::from_min_max(pos2(btn.left() + BTN_MAIN, btn.top()), btn.max);
-    let rl = ui.interact(left_r, eid.with("upd"), if live { Sense::click() } else { Sense::hover() });
+    let updatable = !d.actual;
+    let rl = ui.interact(left_r, eid.with("upd"), if live && updatable { Sense::click() } else { Sense::hover() });
     let ra = ui.interact(arr_r, eid.with("arr"), if live { Sense::click() } else { Sense::hover() });
-    let hl = ctx.animate_bool_with_time(eid.with("hl"), rl.hovered() && live, 0.12);
+    let hl = ctx.animate_bool_with_time(eid.with("hl"), rl.hovered() && live && updatable, 0.12);
     let ha = ctx.animate_bool_with_time(eid.with("ha"), ra.hovered() && live, 0.12);
     p.rect_filled(left_r, 0.0, BTN.lerp_to_gamma(BTN_HOVER, hl).gamma_multiply(k));
     p.rect_filled(arr_r, 0.0, BTN.lerp_to_gamma(BTN_HOVER, ha).gamma_multiply(k));
     p.line_segment([pos2(arr_r.left(), btn.top() + 12.0), pos2(arr_r.left(), btn.bottom() - 12.0)], Stroke::new(1.0_f32, Color32::from_rgb(34, 34, 34).gamma_multiply(k)));
-    text(&p, left_r.center(), Align2::CENTER_CENTER, "Обновить", 14.5, Color32::from_rgb(235, 235, 235).gamma_multiply(k));
+    let btn_label = if updatable { "Обновить" } else { "Актуален" };
+    let btn_color = if updatable { Color32::from_rgb(235, 235, 235) } else { Color32::from_rgb(140, 190, 160) };
+    text(&p, left_r.center(), Align2::CENTER_CENTER, btn_label, 14.5, btn_color.gamma_multiply(k));
     chevron_down(&p, arr_r.center(), 4.5, Color32::from_rgb(225, 225, 225).gamma_multiply(k));
     if (rl.hovered() || ra.hovered()) && live { ctx.set_cursor_icon(CursorIcon::PointingHand); }
 
@@ -1045,8 +1396,16 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
         if d.category == Category::Game { ("Не установлено".to_owned(), ORANGE) } else { ("—".to_owned(), Color32::from_rgb(170, 172, 178)) }
     } else { (d.current_version.clone(), Color32::from_rgb(170, 172, 178)) };
     segments(&p, vx, main.top() + 16.0, 12.5, false, &[("Текущая: ".to_owned(), Color32::from_rgb(150, 154, 162).gamma_multiply(k), false), (cur.0, cur.1.gamma_multiply(k), false)]);
-    let avail = if !d.new_version.is_empty() { d.new_version.clone() } else if !d.date.is_empty() { d.date.clone() } else { "—".to_owned() };
-    segments(&p, vx, main.top() + 34.0, 12.5, false, &[("Доступна: ".to_owned(), Color32::from_rgb(150, 154, 162).gamma_multiply(k), false), (avail, Color32::from_rgb(205, 208, 215).gamma_multiply(k), true)]);
+    let (avail_label, avail, strong) = if !updatable {
+        if !d.date.is_empty() { ("Дата выпуска: ".to_owned(), d.date.clone(), false) } else { ("Обновление: ".to_owned(), "не требуется".to_owned(), false) }
+    } else if !d.new_version.is_empty() {
+        ("Доступна: ".to_owned(), d.new_version.clone(), true)
+    } else if !d.date.is_empty() {
+        ("Доступна: ".to_owned(), d.date.clone(), true)
+    } else {
+        ("Доступна: ".to_owned(), "—".to_owned(), false)
+    };
+    segments(&p, vx, main.top() + 34.0, 12.5, false, &[(avail_label, Color32::from_rgb(150, 154, 162).gamma_multiply(k), false), (avail, Color32::from_rgb(205, 208, 215).gamma_multiply(k), strong)]);
 
     // подробности
     if expand > 0.02 {
@@ -1075,8 +1434,8 @@ fn draw_row(ui: &mut Ui, d: &mut Item, texture: Option<egui::TextureId>, order: 
         }
     }
 
-    if rl.clicked() { return Some(RowAct::Update); }
-    if ra.clicked() { return Some(RowAct::OpenMenu(pos2(arr_r.right(), arr_r.bottom() + 4.0))); }
+    if rl.clicked() && !d.actual { return Some(RowAct::Update); }
+    if ra.clicked() { return Some(RowAct::OpenMenu(pos2(arr_r.right(), arr_r.bottom() + 4.0), arr_r)); }
     None
 }
 
@@ -1084,7 +1443,17 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         self.poll(now);
+        // плавно подтягиваем индикатор к последнему полученному проценту
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let delta = self.scan_target - self.scan_progress;
+        if delta.abs() > 0.0005 {
+            self.scan_progress += delta * (dt * 7.0).min(1.0);
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            self.scan_progress = self.scan_target;
+        }
         if matches!(self.screen, Screen::Home | Screen::Work) || self.busy() { ctx.request_repaint_after(Duration::from_millis(16)); }
+        if self.menu.is_some() { ctx.request_repaint_after(Duration::from_millis(30)); }
 
         let list_t = ctx.animate_bool_with_time(Id::new("scr_list"), self.screen == Screen::List, 0.35);
         let work_t = ctx.animate_bool_with_time(Id::new("scr_work"), self.screen == Screen::Work, 0.35);

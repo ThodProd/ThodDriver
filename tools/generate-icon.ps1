@@ -21,61 +21,60 @@ function New-IconBitmap([int]$size) {
   $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $g.Clear([System.Drawing.Color]::Transparent)
 
-  # blue rounded body
+  # dark rounded body
   $bodyPath = New-RoundedPath (2 * $u) (2 * $u) (252 * $u) (252 * $u) (56 * $u)
-  $bodyBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush ([System.Drawing.PointF]::new(0, 0)), ([System.Drawing.PointF]::new(0, $size)), ([System.Drawing.Color]::FromArgb(255, 66, 133, 247)), ([System.Drawing.Color]::FromArgb(255, 40, 90, 204))
+  $bodyBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush ([System.Drawing.PointF]::new(0, 0)), ([System.Drawing.PointF]::new(0, $size)), ([System.Drawing.Color]::FromArgb(255, 43, 43, 48)), ([System.Drawing.Color]::FromArgb(255, 20, 20, 23))
   $g.FillPath($bodyBrush, $bodyPath)
   $bodyPath.Dispose(); $bodyBrush.Dispose()
 
-  # chip pins
-  $pinPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 219, 232, 255)), ([Math]::Max(1.0, 13 * $u))
-  $pinPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-  $pinPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-  foreach ($offset in @(-30, 0, 30)) {
-    $x = 128 + $offset
-    $g.DrawLine($pinPen, ($x * $u), (52 * $u), ($x * $u), (74 * $u))
-    $g.DrawLine($pinPen, ($x * $u), (182 * $u), ($x * $u), (204 * $u))
-    $y = 128 + $offset
-    $g.DrawLine($pinPen, (52 * $u), ($y * $u), (74 * $u), ($y * $u))
-    $g.DrawLine($pinPen, (182 * $u), ($y * $u), (204 * $u), ($y * $u))
+  if ($size -ge 32) {
+    $borderPath = New-RoundedPath (3 * $u) (3 * $u) (250 * $u) (250 * $u) (55 * $u)
+    $border = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(120, 86, 86, 96)), ([Math]::Max(1.0, 2 * $u))
+    $g.DrawPath($border, $borderPath)
+    $border.Dispose(); $borderPath.Dispose()
   }
-  $pinPen.Dispose()
 
-  # chip body
-  $chipPath = New-RoundedPath (74 * $u) (74 * $u) (108 * $u) (108 * $u) (18 * $u)
-  $chipBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 244, 248, 255))
-  $g.FillPath($chipBrush, $chipPath)
-  $chipPath.Dispose(); $chipBrush.Dispose()
+  # thicker strokes for tiny frames so the mark stays readable
+  $thick = if ($size -le 24) { 30.0 } else { 16.0 }
 
-  # chip core
-  $corePath = New-RoundedPath (104 * $u) (104 * $u) (48 * $u) (48 * $u) (9 * $u)
-  $coreBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 46, 99, 214))
-  $g.FillPath($coreBrush, $corePath)
-  $corePath.Dispose(); $coreBrush.Dispose()
+  # soft red glow around the scan ring
+  if ($size -ge 32) {
+    for ($i = 0; $i -lt 8; $i++) {
+      $alpha = [int](20 - $i * 2.2)
+      if ($alpha -le 0) { continue }
+      $pad = 40 - $i * 3.5
+      $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb($alpha, 238, 50, 46)), ([Math]::Max(1.0, (2.5 + $i * 1.3) * $u))
+      $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+      $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+      $g.DrawArc($pen, ($pad * $u), ($pad * $u), ((256 - 2 * $pad) * $u), ((256 - 2 * $pad) * $u), -90, 300)
+      $pen.Dispose()
+    }
+  }
 
-  # core traces
-  $tracePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 244, 248, 255)), ([Math]::Max(1.0, 5 * $u))
-  $tracePen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-  $tracePen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-  $g.DrawLine($tracePen, (114 * $u), (118 * $u), (142 * $u), (118 * $u))
-  $g.DrawLine($tracePen, (114 * $u), (128 * $u), (134 * $u), (128 * $u))
-  $g.DrawLine($tracePen, (114 * $u), (138 * $u), (142 * $u), (138 * $u))
-  $tracePen.Dispose()
+  # scan ring with a gap (like the progress ring on the home screen)
+  $ring = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 238, 50, 46)), ([Math]::Max(1.0, $thick * $u))
+  $ring.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $ring.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $g.DrawArc($ring, (40 * $u), (40 * $u), (176 * $u), (176 * $u), -90, 300)
+  $ring.Dispose()
 
-  # update badge
-  $badgeRing = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 40, 90, 204))
-  $g.FillEllipse($badgeRing, (154 * $u), (154 * $u), (88 * $u), (88 * $u))
-  $badgeRing.Dispose()
-  $badge = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 53, 196, 106))
-  $g.FillEllipse($badge, (162 * $u), (162 * $u), (72 * $u), (72 * $u))
-  $badge.Dispose()
-  $arrowPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), ([Math]::Max(1.0, 10 * $u))
-  $arrowPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-  $arrowPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-  $g.DrawLine($arrowPen, (198 * $u), (178 * $u), (198 * $u), (214 * $u))
-  $g.DrawLine($arrowPen, (183 * $u), (200 * $u), (198 * $u), (215 * $u))
-  $g.DrawLine($arrowPen, (213 * $u), (200 * $u), (198 * $u), (215 * $u))
-  $arrowPen.Dispose()
+  # dark inner disc
+  $innerR = 88.0 - $thick / 2.0 - 2.0
+  $inner = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 25, 25, 28))
+  $g.FillEllipse($inner, ((128 - $innerR) * $u), ((128 - $innerR) * $u), ((2 * $innerR) * $u), ((2 * $innerR) * $u))
+  $inner.Dispose()
+
+  # white T mark
+  $barH = if ($size -le 24) { 36.0 } else { 26.0 }
+  $barW = if ($size -le 24) { 100.0 } else { 84.0 }
+  $top = 88.0
+  $white = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 243, 246, 251))
+  $barPath = New-RoundedPath ((128 - $barW / 2.0) * $u) ($top * $u) ($barW * $u) ($barH * $u) (($barH / 2.0) * $u)
+  $g.FillPath($white, $barPath)
+  $barPath.Dispose()
+  $stemPath = New-RoundedPath ((128 - $barH / 2.0) * $u) ($top * $u) ($barH * $u) (80 * $u) (($barH / 2.0) * $u)
+  $g.FillPath($white, $stemPath)
+  $stemPath.Dispose(); $white.Dispose()
 
   $g.Dispose()
   return $bmp

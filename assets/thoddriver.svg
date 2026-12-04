@@ -1,22 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" role="img" aria-label="ThodDriver — обновление драйверов">
-  <rect width="800" height="420" fill="#F2F6FC"/>
-  <circle cx="400" cy="210" r="160" fill="#E2ECFA"/>
-  <g transform="translate(272 82) scale(1.0)">
-    <rect x="0" y="0" width="256" height="256" rx="56" fill="#3676E8"/>
-    <g stroke="#DBE8FF" stroke-width="13" stroke-linecap="round">
-      <path d="M98 52v22M128 52v22M158 52v22M98 182v22M128 182v22M158 182v22"/>
-      <path d="M52 98h22M52 128h22M52 158h22M182 98h22M182 128h22M182 158h22"/>
-    </g>
-    <rect x="74" y="74" width="108" height="108" rx="18" fill="#F4F8FF"/>
-    <rect x="104" y="104" width="48" height="48" rx="9" fill="#2E63D6"/>
-    <g stroke="#F4F8FF" stroke-width="5" stroke-linecap="round">
-      <path d="M114 118h28M114 128h20M114 138h28"/>
-    </g>
-    <circle cx="198" cy="198" r="44" fill="#285ACC"/>
-    <circle cx="198" cy="198" r="36" fill="#35C46A"/>
-    <g stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M198 178v36M183 200l15 15 15-15"/>
-    </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" role="img" aria-label="ThodDriver">
+  <rect width="800" height="420" fill="#141416"/>
+  <circle cx="400" cy="210" r="168" fill="#EE322E" fill-opacity="0.05"/>
+  <circle cx="400" cy="210" r="150" fill="#EE322E" fill-opacity="0.07"/>
+  <g transform="translate(272 82)">
+    <rect x="0" y="0" width="256" height="256" rx="56" fill="#202024" stroke="#565660" stroke-width="2" stroke-opacity="0.5"/>
+    <circle cx="128" cy="128" r="96" fill="none" stroke="#EE322E" stroke-opacity="0.10" stroke-width="10"/>
+    <circle cx="128" cy="128" r="88" fill="none" stroke="#EE322E" stroke-width="16" stroke-linecap="round"
+            stroke-dasharray="460.8 92.2" transform="rotate(-90 128 128)"/>
+    <circle cx="128" cy="128" r="79" fill="#19191C"/>
+    <rect x="86" y="88" width="84" height="26" rx="13" fill="#F3F6FB"/>
+    <rect x="115" y="88" width="26" height="80" rx="13" fill="#F3F6FB"/>
   </g>
-  <text x="400" y="396" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="600" fill="#2F3B4F">ThodDriver</text>
+  <text x="400" y="396" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="600" fill="#E8E8EC">ThodDriver</text>
 </svg>
