@@ -23,11 +23,12 @@ use flate2::Compression;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -151,6 +152,16 @@ pub struct DownloadProgress {
     pub written: u64,
     pub total: u64,
     pub speed: f64,
+    /// Сервер не отдаёт данные: соединение переподключается или ждёт ответа.
+    pub stalled: bool,
+}
+
+/// Итог скачивания: готовый файл, отмена пользователем или ошибка.
+#[derive(Debug)]
+pub enum DownloadOutcome {
+    Done(PathBuf),
+    Cancelled,
+    Failed(String),
 }
 
 /// События пакетного обновления для интерфейса.
@@ -783,7 +794,10 @@ fn field_u64(item: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 // ---------------------------------------------------------------------------
 /// Download the driver file for a given update. Returns the local path.
 pub fn download_driver(update: &DriverUpdate, dest_dir: &Path, timeout_secs: u64) -> Option<PathBuf> {
-    download_driver_with_progress(update, dest_dir, timeout_secs, &mut |_| {})
+    match download_driver_ex(update, dest_dir, timeout_secs, None, &mut |_| {}) {
+        DownloadOutcome::Done(path) => Some(path),
+        _ => None,
+    }
 }
 
 /// Download with live byte/speed updates for the UI.
@@ -793,103 +807,348 @@ pub fn download_driver_with_progress(
     timeout_secs: u64,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Option<PathBuf> {
+    match download_driver_ex(update, dest_dir, timeout_secs, None, on_progress) {
+        DownloadOutcome::Done(path) => Some(path),
+        _ => None,
+    }
+}
+
+/// Полный размер пакета из метаданных сервера (`drv_filesize` / `dbxfilesize`).
+pub fn download_size_hint(update: &DriverUpdate) -> Option<u64> {
+    for key in ["drv_filesize", "dbxfilesize"] {
+        if let Some(value) = update.raw.get(key) {
+            let parsed = match value {
+                serde_json::Value::String(text) => text.parse::<u64>().ok(),
+                serde_json::Value::Number(number) => number.as_u64(),
+                _ => None,
+            };
+            if let Some(size) = parsed {
+                if size > 0 {
+                    return Some(size);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| if ch.is_control() || "<>:\"/\\|?*".contains(ch) { '_' } else { ch })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_owned();
+    if cleaned.is_empty() { "driver.dbx".to_owned() } else { cleaned }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.map(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+fn response_length(response: &ureq::Response) -> u64 {
+    response.header("content-length").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn hash_into(file: &mut File, length: u64, hasher: &mut Md5) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut left = length;
+    let mut buffer = [0u8; 64 * 1024];
+    while left > 0 {
+        let want = left.min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        left -= read as u64;
+    }
+    Ok(())
+}
+
+fn file_md5(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Md5::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex_digest(hasher.finalize()))
+}
+
+fn md5_matches(path: &Path, expected_md5: &str) -> bool {
+    if expected_md5.len() != 32 {
+        return true;
+    }
+    file_md5(path).map(|actual| actual == expected_md5).unwrap_or(false)
+}
+
+/// Скачивание с докачкой (HTTP Range), повторами при обрыве и отменой.
+///
+/// Сервер `cd4o.com` часто отдаёт файл рывками и обрывает соединение, поэтому
+/// один `read` с общим таймаутом оставлял интерфейс на нуле на несколько минут.
+/// Здесь каждая попытка имеет свой таймаут, недокачанный файл сохраняется, а
+/// следующая попытка продолжает с места обрыва.
+pub fn download_driver_ex(
+    update: &DriverUpdate,
+    dest_dir: &Path,
+    _timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> DownloadOutcome {
     if update.download_url.is_empty() {
         crate::logging::log("[booster] download skipped: download_url пуст");
-        return None;
+        return DownloadOutcome::Failed("пустой адрес загрузки".to_owned());
     }
     if std::fs::create_dir_all(dest_dir).is_err() {
-        crate::logging::log(format!("[booster] download: не создана папка {}", dest_dir.display()));
-        return None;
+        let message = format!("не создана папка {}", dest_dir.display());
+        crate::logging::log(format!("[booster] download: {message}"));
+        return DownloadOutcome::Failed(message);
     }
-    let filename = update.download_url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let filename = if filename.is_empty() { format!("{}.cab", update.name) } else { filename.to_owned() };
-    let dest = dest_dir.join(filename);
-    crate::logging::log(format!("[booster] download: {} -> {}", update.download_url, dest.display()));
-
-    let response = match agent(timeout_secs).get(&update.download_url).call() {
-        Ok(response) => response,
-        Err(error) => {
-            crate::logging::log(format!("[booster] download failed: {error:?}"));
-            eprintln!("[download_driver] failed: {error}");
-            return None;
-        }
+    let raw_name = update.download_url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let base_name = if raw_name.is_empty() {
+        if update.name.is_empty() { update.dev_id.clone() } else { update.name.clone() }
+    } else {
+        raw_name.to_owned()
     };
-    crate::logging::log(format!("[booster] download HTTP {}; length: {:?}", response.status(), response.header("content-length")));
-    let total = response
-        .header("content-length")
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    let started = Instant::now();
-    let mut last_report = Instant::now();
-    on_progress(DownloadProgress { written: 0, total, speed: 0.0 });
-    let mut file = match File::create(&dest) {
+    let dest = dest_dir.join(sanitize_filename(&base_name));
+    let expected = download_size_hint(update).unwrap_or(0);
+    let expected_md5 = update.hash_key.trim().to_ascii_uppercase();
+    crate::logging::log(format!(
+        "[booster] download: {} -> {} (ожидаемый размер: {})",
+        update.download_url,
+        dest.display(),
+        if expected > 0 { format!("{expected} байт") } else { "неизвестен".to_owned() }
+    ));
+
+    // Если файл уже скачан полностью в прошлый раз — не тратим трафик.
+    if expected > 0 {
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            if meta.len() == expected {
+                if md5_matches(&dest, &expected_md5) {
+                    crate::logging::log(format!("[booster] download: файл уже скачан {}", dest.display()));
+                    on_progress(DownloadProgress { written: expected, total: expected, speed: 0.0, stalled: false });
+                    return DownloadOutcome::Done(dest);
+                }
+                crate::logging::log("[booster] download: файл повреждён, скачиваю заново");
+                let _ = std::fs::remove_file(&dest);
+            } else if meta.len() > expected {
+                crate::logging::log(format!(
+                    "[booster] download: файл длиннее ожидаемого ({} > {expected}), удаляю",
+                    meta.len()
+                ));
+                let _ = std::fs::remove_file(&dest);
+            }
+        }
+    }
+
+    let mut file = match OpenOptions::new().create(true).read(true).write(true).open(&dest) {
         Ok(file) => file,
         Err(error) => {
-            crate::logging::log(format!("[booster] download failed: {error}"));
-            eprintln!("[download_driver] failed: {error}");
-            return None;
+            let message = format!("не открыт файл {}: {error}", dest.display());
+            crate::logging::log(format!("[booster] download failed: {message}"));
+            return DownloadOutcome::Failed(message);
         }
     };
-    let mut reader = response.into_reader();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut written = 0u64;
+    let mut written = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let mut hasher = Md5::new();
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                if let Err(error) = file.write_all(&buffer[..read]) {
-                    crate::logging::log(format!("[booster] download failed: {error}"));
-                    eprintln!("[download_driver] failed: {error}");
-                    return None;
-                }
-                hasher.update(&buffer[..read]);
-                written += read as u64;
-                if last_report.elapsed() >= Duration::from_millis(150) {
-                    let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001);
-                    on_progress(DownloadProgress { written, total, speed });
-                    last_report = Instant::now();
-                }
-            }
-            Err(error) => {
-                crate::logging::log(format!("[booster] download failed: {error}"));
-                eprintln!("[download_driver] failed: {error}");
-                return None;
-            }
+    if written > 0 {
+        if let Err(error) = hash_into(&mut file, written, &mut hasher) {
+            crate::logging::log(format!("[booster] download: не удалось перечитать частичный файл: {error}"));
+            let _ = file.set_len(0);
+            written = 0;
+            hasher = Md5::new();
         }
     }
-    crate::logging::log(format!("[booster] download complete: {} bytes -> {}", written, dest.display()));
-    let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001);
-    on_progress(DownloadProgress { written, total, speed });
+    if let Err(error) = file.seek(SeekFrom::End(0)) {
+        let message = format!("не удалось перейти в конец файла: {error}");
+        crate::logging::log(format!("[booster] download failed: {message}"));
+        return DownloadOutcome::Failed(message);
+    }
+    on_progress(DownloadProgress { written, total: expected, speed: 0.0, stalled: false });
+
+    const MAX_ATTEMPTS: u32 = 400;
+    const MAX_STALLED: u32 = 12;
+    let mut total = expected;
+    let mut last_error = String::new();
+    let mut last_report = Instant::now();
+    let mut last_bytes = written;
+    let mut finished = false;
+    let mut attempt = 0u32;
+    let mut stalled_streak = 0u32;
+
+    while attempt < MAX_ATTEMPTS {
+        if is_cancelled(cancel) {
+            let _ = file.flush();
+            crate::logging::log("[booster] download cancelled пользователем");
+            return DownloadOutcome::Cancelled;
+        }
+        if stalled_streak > 0 {
+            let wait_ms = (stalled_streak as u64 * 700).min(5000);
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+        attempt += 1;
+        let attempt_start = written;
+
+        let request = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(20))
+            .user_agent(USER_AGENT)
+            .build()
+            .get(&update.download_url);
+        let request = if written > 0 { request.set("Range", &format!("bytes={written}-")) } else { request };
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = format!("{error}");
+                crate::logging::log(format!("[booster] download attempt {attempt}: {error}"));
+                on_progress(DownloadProgress { written, total, speed: 0.0, stalled: true });
+                if written > attempt_start { stalled_streak = 0; } else { stalled_streak += 1; }
+                if stalled_streak >= MAX_STALLED { break; }
+                continue;
+            }
+        };
+
+        let status = response.status();
+        let received = response_length(&response);
+        if status == 206 {
+            if received > 0 {
+                total = written + received;
+            }
+        } else if status == 200 {
+            if written > 0 {
+                crate::logging::log("[booster] download: сервер не поддержал докачку, начинаю файл заново");
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                written = 0;
+                last_bytes = 0;
+                hasher = Md5::new();
+            }
+            total = if received > 0 { received } else { expected };
+        } else {
+            last_error = format!("HTTP {status}");
+            crate::logging::log(format!("[booster] download attempt {attempt}: HTTP {status}"));
+            on_progress(DownloadProgress { written, total, speed: 0.0, stalled: true });
+            if written > attempt_start { stalled_streak = 0; } else { stalled_streak += 1; }
+            if stalled_streak >= MAX_STALLED { break; }
+            continue;
+        }
+        if total == 0 {
+            total = expected.max(written);
+        }
+        crate::logging::log(format!(
+            "[booster] download HTTP {status}; length: {:?}; принято ранее: {written}; всего: {total}",
+            response.header("content-length")
+        ));
+        on_progress(DownloadProgress { written, total, speed: 0.0, stalled: false });
+
+        let mut reader = response.into_reader();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut interrupted: Option<String> = None;
+        loop {
+            if is_cancelled(cancel) {
+                let _ = file.flush();
+                crate::logging::log("[booster] download cancelled пользователем");
+                return DownloadOutcome::Cancelled;
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if let Err(error) = file.write_all(&buffer[..read]) {
+                        let message = if error.raw_os_error() == Some(112) {
+                            "на диске недостаточно места для скачивания драйвера".to_owned()
+                        } else {
+                            format!("ошибка записи на диск: {error}")
+                        };
+                        crate::logging::log(format!("[booster] download write failed: {message}"));
+                        let _ = file.flush();
+                        let _ = std::fs::remove_file(&dest);
+                        return DownloadOutcome::Failed(message);
+                    }
+                    hasher.update(&buffer[..read]);
+                    written += read as u64;
+                    if last_report.elapsed() >= Duration::from_millis(180) {
+                        let elapsed = last_report.elapsed().as_secs_f64().max(0.001);
+                        let speed = written.saturating_sub(last_bytes) as f64 / elapsed;
+                        on_progress(DownloadProgress { written, total, speed, stalled: false });
+                        last_report = Instant::now();
+                        last_bytes = written;
+                    }
+                }
+                Err(error) => {
+                    interrupted = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(error) = interrupted {
+            last_error = error;
+            crate::logging::log(format!("[booster] download attempt {attempt} interrupted: {last_error}"));
+            on_progress(DownloadProgress { written, total, speed: 0.0, stalled: true });
+            if expected > 0 && written >= expected {
+                finished = true;
+                break;
+            }
+            if written > attempt_start { stalled_streak = 0; } else { stalled_streak += 1; }
+            if stalled_streak >= MAX_STALLED { break; }
+            continue;
+        }
+        if expected > 0 && written < expected {
+            last_error = format!("получено {written} из {expected} байт");
+            crate::logging::log(format!("[booster] download short read: {last_error}, продолжаю"));
+            on_progress(DownloadProgress { written, total, speed: 0.0, stalled: true });
+            if written > attempt_start { stalled_streak = 0; } else { stalled_streak += 1; }
+            if stalled_streak >= MAX_STALLED { break; }
+            continue;
+        }
+        finished = true;
+        break;
+    }
+
+    let _ = file.flush();
+    drop(file);
+
+    if !finished {
+        let message = if last_error.is_empty() { "сервер не отдал файл драйвера".to_owned() } else { last_error };
+        crate::logging::log(format!(
+            "[booster] download failed after {attempt} attempt(s): {message}; получено {written} байт"
+        ));
+        if written == 0 {
+            let _ = std::fs::remove_file(&dest);
+        }
+        return DownloadOutcome::Failed(message);
+    }
+
+    if written == 0 {
+        crate::logging::log("[booster] download failed: сервер вернул пустой файл");
+        let _ = std::fs::remove_file(&dest);
+        return DownloadOutcome::Failed("сервер вернул пустой файл".to_owned());
+    }
 
     let actual_md5 = hex_digest(hasher.finalize());
-    let expected_md5 = update.hash_key.trim().to_ascii_uppercase();
+    if expected > 0 && expected != written {
+        crate::logging::log(format!(
+            "[booster] download size mismatch: expected {expected}, got {written}; удаляю файл"
+        ));
+        let _ = std::fs::remove_file(&dest);
+        return DownloadOutcome::Failed(format!("размер не совпал: получено {written} из {expected} байт"));
+    }
     if expected_md5.len() == 32 && actual_md5 != expected_md5 {
         crate::logging::log(format!(
             "[booster] download MD5 mismatch: expected {expected_md5}, got {actual_md5}; удаляю файл"
         ));
         let _ = std::fs::remove_file(&dest);
-        return None;
-    }
-
-    let expected_size = update.raw.get("drv_filesize").and_then(|value| match value {
-        serde_json::Value::String(text) => text.parse::<u64>().ok(),
-        serde_json::Value::Number(number) => number.as_u64(),
-        _ => None,
-    });
-    if let Some(expected_size) = expected_size {
-        if expected_size != written {
-            crate::logging::log(format!(
-                "[booster] download size mismatch: expected {expected_size}, got {written}; удаляю файл"
-            ));
-            let _ = std::fs::remove_file(&dest);
-            return None;
-        }
+        return DownloadOutcome::Failed("контрольная сумма файла не совпала".to_owned());
     }
     if expected_md5.len() == 32 {
         crate::logging::log(format!("[booster] download MD5 verified: {actual_md5}"));
     }
-    Some(dest)
+    crate::logging::log(format!("[booster] download complete: {written} bytes -> {}", dest.display()));
+    on_progress(DownloadProgress { written, total: total.max(written), speed: 0.0, stalled: false });
+    DownloadOutcome::Done(dest)
 }
 
 // ---------------------------------------------------------------------------

@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "thod-driver"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "eframe",
  "embed-resource",

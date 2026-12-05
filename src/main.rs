@@ -146,7 +146,7 @@ impl Item {
 enum Message {
     Scan { token: u64, drivers: Vec<Item>, installed: usize, time: String },
     Progress { token: u64, percent: f32, stage: String },
-    UpdateProgress { token: u64, phase: RunPhase, percent: f32, done: u64, total: u64, speed: f64, current: Option<String>, index: usize, count: usize },
+    UpdateProgress { token: u64, phase: RunPhase, percent: f32, done: u64, total: u64, speed: f64, current: Option<String>, index: usize, count: usize, stalled: bool },
     UpdateStatus { token: u64, id: String, status: RunStatus },
     UpdateDone { token: u64, reboot: bool, failed: usize, canceled: bool },
     Log(String),
@@ -169,6 +169,7 @@ struct UpdateSession {
     index: usize,
     count: usize,
     statuses: HashMap<String, RunStatus>,
+    stalled: bool,
     auto_reboot: bool,
     cancel: Arc<AtomicBool>,
     failed: usize,
@@ -684,6 +685,7 @@ impl App {
             index: 0,
             count,
             statuses: HashMap::new(),
+            stalled: false,
             auto_reboot: self.auto_reboot,
             cancel: cancel.clone(),
             failed: 0,
@@ -714,31 +716,61 @@ impl App {
             let mut failed = 0usize;
             let mut done = 0usize;
             let download_dir = data_dir.join("Download");
+            // Прогресс скачивания считаем по байтам, а не по числу драйверов:
+            // иначе один крупный медленный пакет держит общий процент у нуля.
+            let planned_bytes: u64 = updates.iter().map(|(_, update)| booster::download_size_hint(update).unwrap_or(0)).sum();
+            let download_share = if total > 0 { updates.len() as f32 / total as f32 } else if updates.is_empty() { 0.0 } else { 1.0 };
+            let mut downloaded_base: u64 = 0;
+            let byte_percent = |base: u64, written: u64| -> f32 {
+                if planned_bytes > 0 {
+                    let total_written = (base + written).min(planned_bytes);
+                    (total_written as f64 / planned_bytes as f64) as f32 * download_share
+                } else {
+                    0.0
+                }
+            };
 
             for (id, update) in updates.iter() {
                 if stopped() { break; }
                 let title = if update.name.is_empty() { update.dev_id.clone() } else { update.name.clone() };
+                let expected = booster::download_size_hint(update).unwrap_or(0);
                 let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Running });
+                let start_percent = if planned_bytes > 0 {
+                    byte_percent(downloaded_base, 0)
+                } else {
+                    done as f32 / total.max(1) as f32
+                };
                 let _ = tx.send(Message::UpdateProgress {
-                    token, phase: RunPhase::Download, percent: done as f32 / total.max(1) as f32,
-                    done: 0, total: 0, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                    token, phase: RunPhase::Download, percent: start_percent.clamp(0.0, 1.0),
+                    done: downloaded_base, total: planned_bytes, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total, stalled: false,
                 });
                 let _ = tx.send(Message::Log(format!("Скачивание: {title}…")));
-                let path = booster::download_driver_with_progress(update, &download_dir, 300, &mut |p| {
-                    let frac = if p.total > 0 { (p.written as f64 / p.total as f64) as f32 } else { 0.0 };
-                    let percent = ((done as f32 + frac) / total.max(1) as f32).clamp(0.0, 1.0);
+                let outcome = booster::download_driver_ex(update, &download_dir, 300, Some(cancel.as_ref()), &mut |p| {
+                    let percent = if planned_bytes > 0 {
+                        byte_percent(downloaded_base, p.written)
+                    } else {
+                        let frac = if p.total > 0 { p.written as f32 / p.total as f32 } else { 0.0 };
+                        (done as f32 + frac) / total.max(1) as f32
+                    };
                     let _ = tx.send(Message::UpdateProgress {
-                        token, phase: RunPhase::Download, percent, done: p.written, total: p.total,
-                        speed: p.speed, current: Some(id.clone()), index: done + 1, count: total,
+                        token, phase: RunPhase::Download, percent: percent.clamp(0.0, 1.0),
+                        done: downloaded_base + p.written, total: planned_bytes.max(p.total),
+                        speed: p.speed, current: Some(id.clone()), index: done + 1, count: total, stalled: p.stalled,
                     });
                 });
                 if stopped() { break; }
-                match path {
-                    Some(path) => {
+                match outcome {
+                    booster::DownloadOutcome::Done(path) => {
+                        downloaded_base += expected;
                         let _ = tx.send(Message::Log(format!("Скачано: {}", path.display())));
+                        let install_percent = if planned_bytes > 0 {
+                            byte_percent(downloaded_base, 0)
+                        } else {
+                            done as f32 / total.max(1) as f32
+                        };
                         let _ = tx.send(Message::UpdateProgress {
-                            token, phase: RunPhase::Install, percent: done as f32 / total.max(1) as f32,
-                            done: 0, total: 0, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                            token, phase: RunPhase::Install, percent: install_percent.clamp(0.0, 1.0),
+                            done: downloaded_base, total: planned_bytes, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total, stalled: false,
                         });
                         let code = booster::install_driver(&path, true, 600);
                         let need_reboot = code == 3010 || code == 1641;
@@ -752,16 +784,22 @@ impl App {
                             let _ = tx.send(Message::Log(format!("{title} — ошибка установки, код {code}")));
                         }
                     }
-                    None => {
+                    booster::DownloadOutcome::Cancelled => break,
+                    booster::DownloadOutcome::Failed(message) => {
                         failed += 1;
                         let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Failed });
-                        let _ = tx.send(Message::Log(format!("{title} — не удалось скачать")));
+                        let _ = tx.send(Message::Log(format!("{title} — не удалось скачать: {message}")));
                     }
                 }
                 done += 1;
+                let tail_percent = if planned_bytes > 0 {
+                    byte_percent(downloaded_base, 0)
+                } else {
+                    (done as f32 / total.max(1) as f32).clamp(0.0, 1.0)
+                };
                 let _ = tx.send(Message::UpdateProgress {
-                    token, phase: RunPhase::Install, percent: (done as f32 / total.max(1) as f32).clamp(0.0, 1.0),
-                    done: done as u64, total: total as u64, speed: 0.0, current: None, index: done, count: total,
+                    token, phase: RunPhase::Install, percent: tail_percent.clamp(0.0, 1.0),
+                    done: downloaded_base, total: planned_bytes.max(done as u64), speed: 0.0, current: None, index: done, count: total, stalled: false,
                 });
             }
 
@@ -770,7 +808,7 @@ impl App {
                 let _ = tx.send(Message::UpdateStatus { token, id: id.clone(), status: RunStatus::Running });
                 let _ = tx.send(Message::UpdateProgress {
                     token, phase: RunPhase::Install, percent: done as f32 / total.max(1) as f32,
-                    done: done as u64, total: total as u64, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total,
+                    done: done as u64, total: total as u64, speed: 0.0, current: Some(id.clone()), index: done + 1, count: total, stalled: false,
                 });
                 let result = {
                     let mut progress = |message: String| { let _ = tx.send(Message::Log(message)); };
@@ -791,7 +829,7 @@ impl App {
                 done += 1;
                 let _ = tx.send(Message::UpdateProgress {
                     token, phase: RunPhase::Install, percent: (done as f32 / total.max(1) as f32).clamp(0.0, 1.0),
-                    done: done as u64, total: total as u64, speed: 0.0, current: None, index: done, count: total,
+                    done: done as u64, total: total as u64, speed: 0.0, current: None, index: done, count: total, stalled: false,
                 });
             }
 
@@ -865,7 +903,7 @@ impl App {
                     self.scan_stage = "Готово".to_owned();
                     self.open_list(now, None);
                 }
-                Message::UpdateProgress { token, phase, percent, done, total, speed, current, index, count } => {
+                Message::UpdateProgress { token, phase, percent, done, total, speed, current, index, count, stalled } => {
                     if token != self.run_token { continue; }
                     if let Some(run) = &mut self.run {
                         run.phase = phase;
@@ -875,6 +913,7 @@ impl App {
                         run.total_bytes = total;
                         run.index = index;
                         run.count = count;
+                        run.stalled = stalled;
                         if current.is_some() { run.statuses.insert(current.unwrap(), RunStatus::Running); }
                     }
                 }
@@ -1367,6 +1406,7 @@ impl App {
         let speed = run.speed;
         let done_bytes = run.done_bytes;
         let total_bytes = run.total_bytes;
+        let stalled = run.stalled;
         let index = run.index;
         let count = run.count;
         let statuses = run.statuses.clone();
@@ -1389,10 +1429,15 @@ impl App {
                 text(&p, pos2(tx, head.top() + 28.0), Align2::LEFT_CENTER, &title, 22.0, TEXT.gamma_multiply(k));
                 let subtitle = if phase == RunPhase::Download {
                     let speed_text = format!("{}/с", pretty_size(speed.max(0.0) as u64));
-                    if total_bytes > 0 {
-                        format!("{speed_text}   ·   {} / {}", pretty_size(done_bytes), pretty_size(total_bytes))
+                    let size_text = if total_bytes > 0 {
+                        format!("{} / {}", pretty_size(done_bytes), pretty_size(total_bytes))
                     } else {
-                        format!("{speed_text}   ·   {}", pretty_size(done_bytes))
+                        pretty_size(done_bytes)
+                    };
+                    if stalled {
+                        format!("Соединение прервано, повторяю…   ·   {size_text}")
+                    } else {
+                        format!("{speed_text}   ·   {size_text}")
                     }
                 } else {
                     format!("Установлено {index} из {count}")
