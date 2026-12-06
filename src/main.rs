@@ -294,6 +294,8 @@ struct App {
     work_done_at: f64,
     work_stage: Stage,
     icons: IconSet,
+    blur_tex: Option<egui::TextureHandle>,
+    blur_requested: bool,
 }
 
 fn data_dir() -> PathBuf {
@@ -421,20 +423,90 @@ fn draw_gamepad(p: &Painter, c: Pos2, k: f32) {
     p.circle_filled(c + vec2(12.5, -2.0), 2.4, dark);
 }
 
-/// Облачко со стрелкой вниз — индикатор скачивания в шапке обновления.
-fn draw_cloud(p: &Painter, c: Pos2, t: f32, k: f32) {
-    let color = Color32::from_rgb(122, 174, 255).gamma_multiply(k);
-    let bob = (t * 2.4).sin() * 1.5;
-    let cc = c + vec2(0.0, bob - 2.0);
-    p.circle_filled(cc + vec2(-9.0, 3.0), 8.5, color);
-    p.circle_filled(cc + vec2(0.0, -3.0), 11.5, color);
-    p.circle_filled(cc + vec2(10.0, 4.0), 8.0, color);
-    p.rect_filled(Rect::from_center_size(cc + vec2(0.0, 6.0), vec2(29.0, 9.0)), 4.5, color);
-    let dark = Color32::from_rgb(32, 42, 58).gamma_multiply(k);
-    let a = cc + vec2(0.0, 5.0 + (t * 2.6).cos() * 1.2);
-    p.line_segment([a + vec2(0.0, -6.0), a + vec2(0.0, 5.5)], Stroke::new(3.2_f32, dark));
-    p.line_segment([a + vec2(-4.5, 1.0), a + vec2(0.0, 6.0)], Stroke::new(3.2_f32, dark));
-    p.line_segment([a + vec2(4.5, 1.0), a + vec2(0.0, 6.0)], Stroke::new(3.2_f32, dark));
+/// Облачко шапки обновления. Крупное (r ≥ 48) — полная анимация: свечение, комета по кольцу,
+/// пакеты данных падают в облако, стрелки «стекают» сквозь него, при установке крутится шестерёнка
+/// с искрами, в конце облако зеленеет, расходится волна и рисуется галочка. Маленькое — упрощённое.
+fn draw_cloud_badge(p: &Painter, c: Pos2, r: f32, t: f32, k: f32, percent: f32, dl: f32, inst: f32, fin: f32) {
+    let rich = r >= 48.0;
+    let sc = r / 64.0;
+    let col = ACCENT.lerp_to_gamma(GREEN, fin);
+    let ring_w = (r * 0.065).max(3.5);
+    let ring = r - ring_w - 1.0;
+    p.circle_filled(c, r, Color32::from_rgb(36, 40, 50).gamma_multiply(k));
+    if rich {
+        let glow = 0.6 + 0.4 * (t * 2.0).sin();
+        for i in 0..8 {
+            let f = i as f32 / 8.0;
+            p.circle_stroke(c, r + (3.0 + i as f32 * 2.6) * sc, Stroke::new(2.0_f32, col.gamma_multiply((1.0 - f).powi(2) * 0.15 * glow * k)));
+        }
+    }
+    p.circle_stroke(c, ring, Stroke::new(ring_w, Color32::from_rgb(54, 58, 68).gamma_multiply(k)));
+    let prog = if fin > 0.0 { 1.0 } else { percent.clamp(0.0, 1.0) };
+    if prog > 0.01 {
+        thick_arc(p, c, ring, -std::f32::consts::FRAC_PI_2, std::f32::consts::TAU * prog, ring_w, col.gamma_multiply(k));
+        if rich && fin < 0.5 {
+            thick_arc(p, c, ring, t * 2.4, 0.5, ring_w * 0.55, Color32::from_rgb(180, 212, 255).gamma_multiply(0.85 * k * (1.0 - fin * 2.0)));
+        }
+    } else if fin < 0.5 {
+        thick_arc(p, c, ring, t * 2.2, 0.9, ring_w, col.gamma_multiply(0.9 * k));
+    }
+    if fin > 0.01 && fin < 0.999 {
+        p.circle_stroke(c, r + fin * 46.0 * sc, Stroke::new(3.0_f32, GREEN.gamma_multiply((1.0 - fin) * 0.6 * k)));
+    }
+
+    let s = r * if rich { 0.0108 } else { 0.0098 };
+    let bob = (t * 1.8).sin() * (if rich { 3.0 } else { 1.4 }) * sc.max(0.6) * (1.0 - fin);
+    let cc = c + vec2(0.0, 15.0 * s + bob);
+    let dark = Color32::from_rgb(34, 82, 170).lerp_to_gamma(Color32::from_rgb(28, 120, 70), fin);
+    let fill = Color32::from_rgb(70, 140, 248).lerp_to_gamma(GREEN, fin);
+    if rich { draw_cloud_shape(p, cc, s, dark.gamma_multiply(k), 3.0 * sc); }
+    draw_cloud_shape(p, cc, s, fill.gamma_multiply(k), 0.0);
+    if rich {
+        thick_arc(p, cc + vec2(8.0 * s, -24.0 * s), 33.0 * s, -2.5, 1.2, 3.0 * s, Color32::from_white_alpha((70.0 * k) as u8));
+    }
+    let mid = cc + vec2(0.0, -12.0 * s);
+
+    if dl > 0.01 {
+        let arrows = if rich { 2 } else { 1 };
+        for j in 0..arrows {
+            let ph = (t * 0.85 + j as f32 * 0.5).fract();
+            let y = -34.0 + ph * 52.0;
+            let a = (ph * std::f32::consts::PI).sin().powf(0.7) * dl * k;
+            draw_arrow_down(p, pos2(cc.x, cc.y + y * s), s * if rich { 1.2 } else { 1.45 }, Color32::WHITE.gamma_multiply(a));
+        }
+        if rich {
+            let end_y = cc.y - 60.0 * s;
+            let start_y = c.y - r - 12.0 * sc;
+            for i in 0..12 {
+                let x_off = (((i * 7) % 13) as f32 - 6.0) * 6.0 * sc;
+                let dur = 1.3 + (i % 5) as f32 * 0.22;
+                let ph = (t / dur + i as f32 * 0.37).fract();
+                let y = start_y + (end_y - start_y) * ph.powf(1.4);
+                let a = (ph * std::f32::consts::PI).sin() * dl * k;
+                let pc = Color32::from_rgb(150, 198, 255);
+                p.rect_filled(Rect::from_center_size(pos2(c.x + x_off, y), vec2(4.2 * sc, 7.5 * sc)), 1.5, pc.gamma_multiply(a));
+                p.line_segment([pos2(c.x + x_off, y - 5.0 * sc), pos2(c.x + x_off, y - 12.0 * sc)], Stroke::new(1.2_f32, pc.gamma_multiply(a * 0.4)));
+            }
+        }
+    }
+    if inst > 0.01 {
+        draw_gear_r(p, mid, 22.0 * s, t * 1.4, (5.0 * s).max(1.5), Color32::WHITE.gamma_multiply(inst * k));
+        if rich {
+            for i in 0..10 {
+                let ang = i as f32 * 0.628 + t * 0.5;
+                let ph = (t * 0.8 + i as f32 * 0.1).fract();
+                let rad = (30.0 + ph * 30.0) * s;
+                p.circle_filled(mid + vec2(ang.cos(), ang.sin()) * rad, 2.0 * sc, Color32::from_white_alpha((150.0 * (1.0 - ph) * inst * k) as u8));
+            }
+        }
+    }
+    if fin > 0.01 {
+        let a = ease_out_cubic(((fin - 0.35) / 0.65).clamp(0.0, 1.0));
+        let pts = [mid + vec2(-22.0, 0.0) * s, mid + vec2(-7.0, 15.0) * s, mid + vec2(24.0, -16.0) * s];
+        let st = Stroke::new((7.0 * s).max(2.6), Color32::WHITE.gamma_multiply(k));
+        p.line_segment([pts[0], pts[0].lerp(pts[1], (a * 2.0).min(1.0))], st);
+        if a > 0.5 { p.line_segment([pts[1], pts[1].lerp(pts[2], (a - 0.5) * 2.0)], st); }
+    }
 }
 
 /// Обрезает строку многоточием, чтобы она не выходила за `max_w`.
@@ -483,6 +555,62 @@ fn draw_gear_r(p: &Painter, c: Pos2, r: f32, rot: f32, w: f32, color: Color32) {
     }
     p.circle_stroke(c, r * 0.62, Stroke::new(w * 0.85, color));
     p.circle_filled(c, r * 0.2, color);
+}
+
+/// Настоящее размытие: уменьшаем снимок окна в 4 раза и несколько раз усредняем соседние пиксели.
+/// При растягивании на всё окно (линейная фильтрация) получается мягкое «матовое стекло».
+fn blur_image(src: &egui::ColorImage) -> egui::ColorImage {
+    let f = 4usize;
+    let [w, h] = src.size;
+    let (sw, sh) = ((w / f).max(1), (h / f).max(1));
+    let mut a = vec![[0f32; 3]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut acc = [0f32; 3];
+            let mut n = 0f32;
+            for dy in 0..f {
+                for dx in 0..f {
+                    let (px, py) = ((x * f + dx).min(w - 1), (y * f + dy).min(h - 1));
+                    let c = src.pixels[py * w + px];
+                    acc[0] += c.r() as f32;
+                    acc[1] += c.g() as f32;
+                    acc[2] += c.b() as f32;
+                    n += 1.0;
+                }
+            }
+            a[y * sw + x] = [acc[0] / n, acc[1] / n, acc[2] / n];
+        }
+    }
+    let r = 4i32;
+    for _ in 0..3 {
+        let mut tmp = a.clone();
+        for y in 0..sh {
+            for x in 0..sw {
+                let mut acc = [0f32; 3];
+                for d in -r..=r {
+                    let xx = (x as i32 + d).clamp(0, sw as i32 - 1) as usize;
+                    let v = a[y * sw + xx];
+                    acc[0] += v[0]; acc[1] += v[1]; acc[2] += v[2];
+                }
+                let n = (2 * r + 1) as f32;
+                tmp[y * sw + x] = [acc[0] / n, acc[1] / n, acc[2] / n];
+            }
+        }
+        for y in 0..sh {
+            for x in 0..sw {
+                let mut acc = [0f32; 3];
+                for d in -r..=r {
+                    let yy = (y as i32 + d).clamp(0, sh as i32 - 1) as usize;
+                    let v = tmp[yy * sw + x];
+                    acc[0] += v[0]; acc[1] += v[1]; acc[2] += v[2];
+                }
+                let n = (2 * r + 1) as f32;
+                a[y * sw + x] = [acc[0] / n, acc[1] / n, acc[2] / n];
+            }
+        }
+    }
+    let pixels: Vec<Color32> = a.iter().map(|v| Color32::from_rgb(v[0] as u8, v[1] as u8, v[2] as u8)).collect();
+    egui::ColorImage { size: [sw, sh], pixels }
 }
 
 fn matches_search(item: &Item, query: &str) -> bool {
@@ -559,6 +687,7 @@ impl App {
             rescanning: false, rescan_started: 0.0, pending_scan: None,
             work_total: 0, work_done: 0, work_progress: 0.0, work_started: None, work_last_done: 0.0, work_done_at: 0.0, work_stage: Stage::Prepare,
             icons,
+            blur_tex: None, blur_requested: false,
         }
     }
 
@@ -1177,8 +1306,13 @@ impl App {
         }
         draw_icon(&p, self.icons.id(Icon::App), pos2(left + 11.0, tb.center().y), 23.0, 1.0);
         let name = text(&p, pos2(left + 30.0, tb.center().y), Align2::LEFT_CENTER, "ThodDriver", 14.5, TEXT);
-        text(&p, pos2(name.right() + 7.0, tb.center().y + 0.5), Align2::LEFT_CENTER, env!("CARGO_PKG_VERSION"), 11.0, Color32::from_rgb(125, 128, 135));
-        text(&p, tb.center(), Align2::CENTER_CENTER, "Драйверы устройств и игровые компоненты", 12.0, Color32::from_rgb(130, 132, 138));
+        let ver = text(&p, pos2(name.right() + 7.0, tb.center().y + 0.5), Align2::LEFT_CENTER, env!("CARGO_PKG_VERSION"), 11.0, Color32::from_rgb(125, 128, 135));
+        // центральная подпись показывается только если помещается между левой группой и кнопками окна
+        let sub = "Драйверы устройств и игровые компоненты";
+        let sw = p.layout_no_wrap(sub.to_owned(), FontId::proportional(12.0), Color32::WHITE).size().x;
+        if tb.center().x - sw / 2.0 > ver.right() + 24.0 && tb.center().x + sw / 2.0 < gear.left() - 24.0 {
+            text(&p, tb.center(), Align2::CENTER_CENTER, sub, 12.0, Color32::from_rgb(130, 132, 138));
+        }
     }
 
     fn go_home(&mut self) {
@@ -1309,11 +1443,8 @@ impl App {
         let w = ui.available_width();
         let phase = self.run.as_ref().map(|run| run.phase);
         let running = matches!(phase, Some(RunPhase::Download) | Some(RunPhase::Install));
-        let head_h = match phase {
-            Some(RunPhase::Download) | Some(RunPhase::Install) => 126.0,
-            Some(_) => 96.0,
-            None => 88.0,
-        };
+        let head_target = if running { 176.0 } else { 96.0 };
+        let head_h = ctx.animate_value_with_time(Id::new("run_head_h"), head_target, 0.35);
         let (head, _) = ui.allocate_exact_size(vec2(w, head_h), Sense::hover());
         let p = ui.painter().clone();
         // одна сетка для шапки, строки «выбрать все», строк списка и нижней панели
@@ -1558,21 +1689,27 @@ impl App {
         let statuses = run.statuses.clone();
         let reboot = run.reboot;
         let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
         let t = now as f32;
         let active = matches!(phase, RunPhase::Download | RunPhase::Install);
-        let ic = pos2(head.left() + 52.0, head.top() + if active { 52.0 } else { 46.0 });
-        let tx = ic.x + 46.0;
+        // та же сетка, что и у обычной шапки, списка и строк: тексты не прыгают между режимами
+        let (gl, gr) = (head.left() + PAD, head.right() - PAD);
+        let br = if active { 62.0 } else { 34.0 };
+        let ic = pos2(gl + br, head.top() + if active { 88.0 } else { 48.0 });
+        let tx = gl + 2.0 * br + 22.0;
+        let fin = ctx.animate_bool_with_time(Id::new("run_fin"), phase == RunPhase::Finished, 0.6);
+        let dl = ctx.animate_bool_with_time(Id::new("run_dl"), phase == RunPhase::Download, 0.3);
+        let inst = ctx.animate_bool_with_time(Id::new("run_inst"), phase == RunPhase::Install, 0.3);
 
         match phase {
             RunPhase::Download | RunPhase::Install => {
-                p.circle_filled(ic, 27.0, Color32::from_rgb(38, 48, 64).gamma_multiply(k));
-                draw_cloud(&p, ic, t, k);
+                draw_cloud_badge(&p, ic, br, t, k, percent, dl, inst, 0.0);
                 let title = if phase == RunPhase::Download {
                     format!("Скачивание… ({}%)", (percent * 100.0).round() as i32)
                 } else {
                     format!("Установка… ({}%)", (percent * 100.0).round() as i32)
                 };
-                text(&p, pos2(tx, head.top() + 28.0), Align2::LEFT_CENTER, &title, 22.0, TEXT.gamma_multiply(k));
+                text(&p, pos2(tx, head.top() + 52.0), Align2::LEFT_CENTER, &title, 22.0, TEXT.gamma_multiply(k));
                 let subtitle = if phase == RunPhase::Download {
                     let speed_text = format!("{}/с", pretty_size(speed.max(0.0) as u64));
                     let size_text = if total_bytes > 0 {
@@ -1588,10 +1725,11 @@ impl App {
                 } else {
                     format!("Установлено {index} из {count}")
                 };
-                text(&p, pos2(tx, head.top() + 56.0), Align2::LEFT_CENTER, &subtitle, 14.0, MUTED.gamma_multiply(k));
+                let subtitle = fit_text(&p, &subtitle, 14.0, (gr - 176.0 - 24.0 - tx).max(160.0));
+                text(&p, pos2(tx, head.top() + 82.0), Align2::LEFT_CENTER, &subtitle, 14.0, MUTED.gamma_multiply(k));
 
-                let stop = Rect::from_min_size(pos2(head.right() - 24.0 - 176.0, head.top() + 24.0), vec2(176.0, 40.0));
-                let bar = Rect::from_min_max(pos2(tx, head.top() + 80.0), pos2(stop.left() - 24.0, head.top() + 88.0));
+                let stop = Rect::from_min_size(pos2(gr - 176.0, head.top() + 47.0), vec2(176.0, 40.0));
+                let bar = Rect::from_min_max(pos2(tx, head.top() + 112.0), pos2(stop.left() - 24.0, head.top() + 120.0));
                 p.rect_filled(bar, 4.0, Color32::from_rgb(58, 58, 62).gamma_multiply(k));
                 let fill = (bar.width() * percent).max(0.0);
                 if fill > 0.5 {
@@ -1599,31 +1737,30 @@ impl App {
                     p.rect_filled(Rect::from_min_size(bar.min + vec2(0.0, 1.0), vec2(fill.max(1.0), 2.0)), 1.0, Color32::from_rgb(255, 158, 130).gamma_multiply(k * 0.8));
                 }
 
-                let cb = checkbox(ui, pos2(tx + 9.0, head.top() + 108.0), self.auto_reboot, k, Id::new("auto_reboot"), live);
+                let cb = checkbox(ui, pos2(tx + 9.0, head.top() + 148.0), self.auto_reboot, k, Id::new("auto_reboot"), live);
                 if cb.clicked() {
                     self.auto_reboot = !self.auto_reboot;
                     if let Some(run) = &mut self.run { run.auto_reboot = self.auto_reboot; }
                 }
-                text(&p, pos2(tx + 28.0, head.top() + 108.0), Align2::LEFT_CENTER, "Автоматически перезагрузить компьютер", 13.0, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
+                text(&p, pos2(tx + 28.0, head.top() + 148.0), Align2::LEFT_CENTER, "Автоматически перезагрузить компьютер", 13.0, Color32::from_rgb(190, 192, 198).gamma_multiply(k));
                 if flat_button(ui, stop, Id::new("run_stop"), "Остановить", RED, RED_HOVER, k, live).clicked() {
                     self.stop_update(now);
                 }
             }
             RunPhase::Finished => {
-                p.circle_filled(ic, 24.0, Color32::from_rgb(28, 62, 42).gamma_multiply(k));
-                let st = Stroke::new(2.8_f32, GREEN.gamma_multiply(k));
-                p.line_segment([ic + vec2(-8.0, 1.0), ic + vec2(-2.0, 7.0)], st);
-                p.line_segment([ic + vec2(-2.0, 7.0), ic + vec2(9.0, -6.0)], st);
+                draw_cloud_badge(&p, ic, 34.0, t, k, 1.0, 0.0, 0.0, fin.max(0.001));
                 let title = if reboot { "Установка завершена" } else { "Всё обновлено!" };
-                text(&p, pos2(tx, head.top() + 32.0), Align2::LEFT_CENTER, title, 22.0, TEXT.gamma_multiply(k));
+                text(&p, pos2(tx, head.top() + 35.0), Align2::LEFT_CENTER, title, 22.0, TEXT.gamma_multiply(k));
                 let subtitle = if reboot {
                     "Требуется перезагрузка компьютера, чтобы применить изменения."
                 } else {
                     "Все выбранные драйверы установлены. Идёт повторная проверка…"
                 };
-                text(&p, pos2(tx, head.top() + 62.0), Align2::LEFT_CENTER, subtitle, 14.0, MUTED.gamma_multiply(k));
+                let sub_w = (if reboot { gr - 190.0 - 24.0 } else { gr }) - tx;
+                let subtitle = fit_text(&p, subtitle, 14.0, sub_w.max(160.0));
+                text(&p, pos2(tx, head.top() + 62.0), Align2::LEFT_CENTER, &subtitle, 14.0, MUTED.gamma_multiply(k));
                 if reboot {
-                    let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 25.0), vec2(190.0, 42.0));
+                    let btn = Rect::from_min_size(pos2(gr - 190.0, head.top() + 27.0), vec2(190.0, 42.0));
                     let glow = 0.5 + 0.5 * (t * 2.6).sin();
                     p.rect_filled(btn.expand(5.0 + 5.0 * glow), 9.0, Color32::from_rgba_unmultiplied(238, 50, 46, (20.0 + 56.0 * glow) as u8).gamma_multiply(k));
                     if flat_button(ui, btn, Id::new("run_reboot"), "Перезагрузить", RED, RED_HOVER, k, live).clicked() {
@@ -1632,10 +1769,11 @@ impl App {
                 }
             }
             RunPhase::Failed => {
-                p.circle_filled(ic, 26.0, Color32::from_rgb(64, 52, 22).gamma_multiply(k));
-                p.circle_filled(ic, 17.0, ORANGE.gamma_multiply(k));
-                text(&p, ic, Align2::CENTER_CENTER, "!", 22.0, Color32::from_rgb(40, 34, 14).gamma_multiply(k));
-                text(&p, pos2(tx, head.top() + 32.0), Align2::LEFT_CENTER, "Ошибка обновления!", 22.0, TEXT.gamma_multiply(k));
+                let fic = pos2(gl + 34.0, ic.y);
+                p.circle_filled(fic, 26.0, Color32::from_rgb(64, 52, 22).gamma_multiply(k));
+                p.circle_filled(fic, 17.0, ORANGE.gamma_multiply(k));
+                text(&p, fic + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", 22.0, Color32::from_rgb(40, 34, 14).gamma_multiply(k));
+                text(&p, pos2(tx, head.top() + 35.0), Align2::LEFT_CENTER, "Ошибка обновления!", 22.0, TEXT.gamma_multiply(k));
                 let done = |id: &str| matches!(statuses.get(id), Some(RunStatus::Installed) | Some(RunStatus::Restart));
                 let remain_dev = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Device && !done(&d.id)).count();
                 let remain_game = self.candidates.iter().filter(|d| !d.actual && d.category == Category::Game && !done(&d.id)).count();
@@ -1653,7 +1791,7 @@ impl App {
                 if segs.is_empty() { segs.push(("Повторите попытку обновления.".to_owned(), body, false)); }
                 let total: f32 = segs.iter().map(|(s, _, _)| p.layout_no_wrap(s.clone(), FontId::proportional(15.0), Color32::WHITE).size().x).sum();
                 segments(&p, tx + total, head.top() + 62.0, 15.0, false, &segs);
-                let btn = Rect::from_min_size(pos2(head.right() - 24.0 - 190.0, head.top() + 25.0), vec2(190.0, 42.0));
+                let btn = Rect::from_min_size(pos2(gr - 190.0, head.top() + 27.0), vec2(190.0, 42.0));
                 if flat_button(ui, btn, Id::new("run_retry"), "Обновить сейчас", RED, RED_HOVER, k, live).clicked() {
                     self.run = None;
                     self.state = State::Ready;
@@ -1979,13 +2117,23 @@ impl App {
 
     fn draw_rescan(&mut self, ctx: &egui::Context, now: f64) {
         let a = ctx.animate_bool_with_time(Id::new("rescan_a"), self.rescanning, 0.35);
-        if a < 0.01 { return; }
+        if a < 0.01 {
+            if !self.rescanning { self.blur_tex = None; self.blur_requested = false; }
+            return;
+        }
+        let blur_a = ctx.animate_bool_with_time(Id::new("rescan_blur_a"), self.blur_tex.is_some(), 0.4);
+        let blur_id = self.blur_tex.as_ref().map(|t| t.id());
         let screen = ctx.screen_rect();
         let body = Rect::from_min_max(pos2(screen.left(), screen.top() + TITLE_H), screen.max);
         egui::Area::new(Id::new("rescan_dim")).order(egui::Order::Foreground).fixed_pos(body.min).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(body.size(), Sense::click_and_drag());
             let p = ui.painter();
-            p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(14, 14, 16, (196.0 * a) as u8));
+            if let Some(id) = blur_id {
+                // размытая копия окна (без заголовка) плавно проявляется под затемнением
+                let uv = Rect::from_min_max(pos2(0.0, TITLE_H / screen.height()), pos2(1.0, 1.0));
+                p.image(id, r, uv, Color32::WHITE.gamma_multiply(a * blur_a));
+            }
+            p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(14, 14, 16, ((196.0 - 96.0 * blur_a) * a) as u8));
             for i in 0..12 {
                 p.circle_filled(r.center(), 340.0 - i as f32 * 22.0, ACCENT.gamma_multiply(0.018 * a));
             }
@@ -2273,6 +2421,19 @@ impl eframe::App for App {
         }
         if self.rescanning && self.pending_scan.is_some() && now - self.rescan_started >= 2.8 {
             self.finish_rescan(now);
+        }
+        // реальное размытие фона: снимок окна в начале повторной проверки → размытие на CPU → текстура
+        if self.rescanning && !self.blur_requested {
+            self.blur_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        let shot: Option<Arc<egui::ColorImage>> = ctx.input(|i| i.events.iter().filter_map(|e| {
+            if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }
+        }).last());
+        if let Some(img) = shot {
+            if self.rescanning && self.blur_tex.is_none() {
+                self.blur_tex = Some(ctx.load_texture("rescan-blur", blur_image(&img), egui::TextureOptions::LINEAR));
+            }
         }
         // плавно подтягиваем индикатор к последнему полученному проценту
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
